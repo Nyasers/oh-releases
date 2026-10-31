@@ -661,6 +661,18 @@ function ReleasesCard() {
    */
   const coldStartRef = React.useRef(false);
 
+  /**
+   * 列表、选中位置与“库里最新版本数”的最新值。
+   *
+   * mergeList 与哨兵轮询都靠它们判断“哪一条是新的、当前停在哪一版、库变了没有”，
+   * 而这两个回调被 useCallback([]) 固定住：读 state 只会读到挂载那一刻的闭包值。
+   */
+  const listRef = React.useRef(list);
+  listRef.current = list;
+  const indexRef = React.useRef(index);
+  indexRef.current = index;
+  const seenCountRef = React.useRef(null);
+
   const currentItem = list.items[index] ?? null;
   const currentTag = currentItem?.tag ?? null;
   const currentDetail = currentTag ? details[currentTag] ?? null : null;
@@ -688,13 +700,32 @@ function ReleasesCard() {
    */
   const detailsRef = React.useRef({});
 
+  /**
+   * 正在飞的详情请求。
+   *
+   * 同一个 tag 可能同时被首屏、侧栏选择、列表重排各要一次，三个请求打同一条路由
+   * 只会浪费一次往返，还让后来的覆盖先到的。同一时刻只留一份，其余等它。
+   */
+  const inflightRef = React.useRef(new Map());
+
   const loadDetail = React.useCallback(async (tag, force) => {
     if (!tag) return null;
     if (!force && detailsRef.current[tag]) return detailsRef.current[tag];
-    const detail = await api("releases/" + encodeURIComponent(tag) + (force ? "?refresh=1" : ""));
-    detailsRef.current = { ...detailsRef.current, [tag]: detail };
-    setDetails(detailsRef.current);
-    return detail;
+    if (!force) {
+      const pending = inflightRef.current.get(tag);
+      if (pending) return pending;
+    }
+    const request = api("releases/" + encodeURIComponent(tag) + (force ? "?refresh=1" : ""))
+      .then((detail) => {
+        detailsRef.current = { ...detailsRef.current, [tag]: detail };
+        setDetails(detailsRef.current);
+        return detail;
+      })
+      .finally(() => {
+        inflightRef.current.delete(tag);
+      });
+    inflightRef.current.set(tag, request);
+    return request;
   }, []);
 
   /** 首屏：列表、状态、第一版详情一起拉。 */
@@ -713,6 +744,10 @@ function ReleasesCard() {
       const [page, state] = await Promise.all([loadPage(), api("state")]);
       setList({ items: page.items ?? [], total: page.total ?? 0, offset: 0 });
       setAppState(state);
+      // 哨兵的基线：这一次列表与库里的版本数已经对齐，下一次发现不同才是“库变了”。
+      seenCountRef.current = Number.isFinite(Number(state?.counts?.versions))
+        ? Number(state.counts.versions)
+        : null;
       setIndex(0);
       setStatus("ready");
 
@@ -786,30 +821,42 @@ function ReleasesCard() {
   /**
    * 合并新拉到的列表，并按 diff 标出新增项。
    *
-   * 内容完全没变就返回旧引用，避免无意义的 re-render（面板推送也会跟着少一次）。
+   * 内容完全没变就什么也不做，避免无意义的 re-render（面板推送也会跟着少一次）。
    */
   const mergeList = React.useCallback((incoming, total) => {
-    setList((prev) => {
-      const next = Array.isArray(incoming) ? incoming : [];
-      const known = new Set(prev.items.map((item) => item.tag));
-      const fresh = next.filter((item) => item?.tag && !known.has(item.tag)).map((item) => item.tag);
-      if (next.length === prev.items.length && next[0]?.tag === prev.items[0]?.tag) return prev;
+    const prev = listRef.current;
+    const next = Array.isArray(incoming) ? incoming : [];
+    if (next.length === prev.items.length && next[0]?.tag === prev.items[0]?.tag) return;
 
-      if (fresh.length > 0) {
-        setJustArrived((old) => {
-          const merged = new Set(old);
-          for (const tag of fresh) merged.add(tag);
-          return merged;
-        });
-        if (freshTimer.current) clearTimeout(freshTimer.current);
-        freshTimer.current = setTimeout(() => {
-          setJustArrived(new Set());
-          freshTimer.current = null;
-        }, 4000);
-      }
+    const known = new Set(prev.items.map((item) => item?.tag));
+    const fresh = next.filter((item) => item?.tag && !known.has(item.tag)).map((item) => item.tag);
 
-      return { items: next, total: Number(total) || next.length, offset: 0 };
-    });
+    if (fresh.length > 0) {
+      setJustArrived((old) => {
+        const merged = new Set(old);
+        for (const tag of fresh) merged.add(tag);
+        return merged;
+      });
+      if (freshTimer.current) clearTimeout(freshTimer.current);
+      freshTimer.current = setTimeout(() => {
+        setJustArrived(new Set());
+        freshTimer.current = null;
+      }, 4000);
+    }
+
+    /*
+     * index 记的是位置，列表一重排就会指到别人身上。
+     *
+     * 停在最新一版（index 0）时跟着新的第一版走，这就是用户期待的“有新版本就
+     * 显示新版本”；翻在旧版时按 tag 重新定位，不要把人悄悄换到一条没读过的版本上。
+     */
+    const prevTag = prev.items[indexRef.current]?.tag ?? null;
+    if (prevTag && indexRef.current !== 0) {
+      const at = next.findIndex((item) => item?.tag === prevTag);
+      if (at >= 0 && at !== indexRef.current) setIndex(at);
+    }
+
+    setList({ items: next, total: Number(total) || next.length, offset: 0 });
   }, []);
 
   /**
@@ -1112,7 +1159,69 @@ function ReleasesCard() {
         }
       }
     };
-  }, [loadState]);
+  }, [loadState, loadPage, mergeList]);
+
+  /**
+   * 当前版本换了、手头却没有它的详情时去取。
+   *
+   * 详情只由 goTo 与首屏发，而列表会因新版本入库而重排：index 0 换人、按 tag
+   * 重定位到别的行，currentTag 都跟着变。少了这一步，新版本出现后正文会一直
+   * 停在“正在读这一版的内容…”。
+   */
+  React.useEffect(() => {
+    if (status !== "ready" || !currentTag) return;
+    if (detailsRef.current[currentTag]) return;
+    setDetailError(null);
+    loadDetail(currentTag, false).catch((err) => setDetailError(err));
+  }, [status, currentTag, loadDetail]);
+
+  /**
+   * 数据哨兵：页面可见时对一次库里的版本数。
+   *
+   * 后端的 oh-releases:release / oh-releases:backfill 事件要 app/events.emit
+   * 授权（默认关闭），拿不到授权时一条也送不到页面。那时如果没有自己的轮询，
+   * 新版本就只能靠用户点“刷新”或重开卡才出现；而下载页自己在轮询，照常更新，
+   * 看上去就像“只有下载页是活的”。
+   *
+   * 一跳只读一次 /state（本进程内查库计数），拿到 counts.versions 与上次对一下，
+   * 变了才去拉列表。页面不可见时不发请求；切回可见时补一拍。
+   */
+  const SENTINEL_MS = 10000;
+
+  React.useEffect(() => {
+    if (status !== "ready") return undefined;
+    let stopped = false;
+
+    const tick = async () => {
+      if (stopped) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const state = await loadState();
+      if (stopped || !state) return;
+      const count = Number(state?.counts?.versions);
+      if (!Number.isFinite(count)) return;
+      const seen = seenCountRef.current;
+      seenCountRef.current = count;
+      // 第一拍只对齐基线：boot 刚拉过列表，这时候重拉一次没有信息量。
+      if (seen === null || seen === count) return;
+      const page = await loadPage();
+      if (stopped) return;
+      mergeList(page.items, page.total);
+    };
+
+    const timer = setInterval(() => {
+      void tick();
+    }, SENTINEL_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void tick();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [status, loadState, loadPage, mergeList]);
 
   // ---- 渲染
 

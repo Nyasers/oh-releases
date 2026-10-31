@@ -173,9 +173,9 @@ export default defineApp(async (sdk) => {
   /**
    * 三个"发了就不等"的宿主调用。
    *
-   * sdk.logger.* 与 sdk.appEvents.emit 跨进程都是 Promise：裸调用留下的 rejection
-   * 会变成未处理的拒绝。日志与事件都是观察者，不该让业务流程跟着断，所以在这里
-   * 各自吞掉自己的失败。
+   * sdk.logger.* 与 sdk.appEvents.emit 经过 SDK 的 domain 适配器后都是 Promise：
+   * 裸调用留下的 rejection 会变成未处理的拒绝。日志与事件都是观察者，不该让业务
+   * 流程跟着断，所以在这里各自吞掉自己的失败。
    */
   const logWarn = (message) => {
     sdk.logger.warn(message).catch(() => {});
@@ -183,8 +183,25 @@ export default defineApp(async (sdk) => {
   const logInfo = (message) => {
     sdk.logger.info(message).catch(() => {});
   };
+
+  /**
+   * 事件通道失败只报一次。
+   *
+   * appEvents 要 app/events.emit 授权（默认关闭）。没有授权时每次 emit 都拒绝，
+   * 页面就收不到任何“入库了一版”的推送，只能靠自己的低频轮询发现变化。这条事实
+   * 该在日志里出现一次，而不是每条事件刷一行，也不是彻底静默。
+   */
+  let eventChannelReported = false;
+
   const emitEvent = (type, payload) => {
-    sdk.appEvents.emit(type, payload).catch(() => {});
+    sdk.appEvents.emit(type, payload).catch((error) => {
+      if (eventChannelReported) return;
+      eventChannelReported = true;
+      logWarn(
+        "oh-releases 事件通道不可用（缺 app/events.emit 授权），页面改用低频轮询发现新版本：" +
+          messageOf(error),
+      );
+    });
   };
 
   const currentSettings = () => readSettings(store, dataDir);
