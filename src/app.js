@@ -49,6 +49,7 @@ import {
   writeSettings,
 } from "./lib/settings.js";
 import { openStore, STATE_LAST_CHECK_AT, STATE_LAST_ETAG } from "./lib/store.js";
+import { markSeenToLatest, refreshCardActivity, unreadSnapshot } from "./lib/unread.js";
 import {
   describeAsset,
   isVersionTag,
@@ -699,6 +700,16 @@ export default defineApp(async (sdk) => {
         await autoDownload(version);
       }
     }
+
+    // 入库了新版本就把卡片页按钮上的未读点点亮。页面没打开也照样点：提醒的意义
+    // 就在于用户此刻不在这张卡上。写不进去只是灯没亮，不影响这一轮检查的结果。
+    if (result.newVersions.length > 0) {
+      try {
+        await refreshCardActivity(sdk, store);
+      } catch (error) {
+        logWarn("oh-releases 未读状态点没写上：" + messageOf(error));
+      }
+    }
     return result;
   }
 
@@ -1151,6 +1162,8 @@ export default defineApp(async (sdk) => {
           backfillStateText: store.getBackfillState() === 1 ? "已完成" : "未完成",
           last_check_at: Number.isFinite(lastCheckAt) ? lastCheckAt : null,
           last_etag: store.getState(STATE_LAST_ETAG, null),
+          // 未读：库里比已读锚点新的条目数。页面据此决定「版本」标签上要不要带点。
+          unread: unreadSnapshot(store),
           counts: {
             versions: store.countVersions(),
             absent: store.listAbsent().length,
@@ -1171,6 +1184,60 @@ export default defineApp(async (sdk) => {
           downloadPath: downloadsDir(),
           platform: process.platform,
         });
+      }),
+    );
+
+    /**
+     * 把「最新一版已读」写下来。
+     *
+     * 页面只在真的停在最新一版上时调它，所以这里不接受参数：客户端自己指定
+     * 一个 tag 会让「已读」变成可以往回写的动作，翻一页旧版就能把一堆未读清掉。
+     */
+    app.post(
+      "/seen",
+      route(async (c) => {
+        const seen = markSeenToLatest(store);
+        if (!seen.ok) return c.json({ ok: true, unread: unreadSnapshot(store), activity: null });
+        let activity = null;
+        try {
+          const refreshed = await refreshCardActivity(sdk, store);
+          activity = refreshed.activity;
+        } catch (error) {
+          logWarn("oh-releases 未读状态点没写上：" + messageOf(error));
+        }
+        return c.json({ ok: true, changed: seen.changed, seenTag: seen.seenTag, unread: unreadSnapshot(store), activity });
+      }),
+    );
+
+    /**
+     * 按库里的快照重画一次状态点。
+     *
+     * 页面在启动、以及看到未读数变化时调。页面重载会把宿主那边的 chrome 描述
+     * 带回 manifest 默认，点也跟着没，而库里还存着未读——这一跳就是为了把它们
+     * 重新对上。已经对齐时只读一次就返回，不写。
+     */
+    app.post(
+      "/activity",
+      route(async (c) => {
+        try {
+          const refreshed = await refreshCardActivity(sdk, store);
+          // views / written 是排查用的读数：点没亮起来时先看有没有活卡视图，
+          // 再看写没写出去。页面不拿它做分支。
+          return c.json({
+            ok: true,
+            activity: refreshed.activity,
+            views: refreshed.views ?? 0,
+            written: refreshed.written ?? 0,
+            unread: unreadSnapshot(store),
+          });
+        } catch (error) {
+          return c.json({
+            ok: false,
+            activity: null,
+            unread: unreadSnapshot(store),
+            error: { code: "CHROME_WRITE_FAILED", message: messageOf(error) },
+          });
+        }
       }),
     );
 
@@ -1408,6 +1475,12 @@ export default defineApp(async (sdk) => {
   if (!store.getState(STATE_SETTINGS, null)) {
     writeSettings(store, settings);
   }
+
+  // 卡片页按钮上的未读点是宿主的运行态，App 重载后回到默认；库里还留着未读。
+  // 这里重画一次，视图还没起来时它什么也不做，页面启动时会再要一次。
+  void refreshCardActivity(sdk, store).catch((error) => {
+    logWarn("oh-releases 未读状态点没写上：" + messageOf(error));
+  });
 });
 
 /** 探测当前生效的下载源：发一个字节的 Range 请求，看是否 206 + content-range。 */

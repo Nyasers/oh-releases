@@ -9,6 +9,7 @@
 - **展示**：一张整页卡，顶部切“版本 / 设置”；版本视图左侧版本列表，正文区是变更条目，右侧是安装包 / 压缩包 / 清单三组资产
 - **下载**：常驻下载服务维护一个全局连接池，断点续传、分片并行、进度回传，下完按官方 sha256 校验；下载源由用户自己配（直连 GitHub 或自填反代前缀）
 - **下载页**：主页第三个视图，实时看总速度、连接占用、每个任务的进度；支持暂停、继续、取消，连接数按 2 的幂调节
+- **未读提醒**：库里有没看过的版本时，卡片页按钮与页内“版本”标签各带一颗点；停在最新一版就算看过
 
 ## 目录
 
@@ -20,6 +21,7 @@ src/lib/store.js       node:sqlite 存储（WAL，data.db）
 src/lib/upstream.js    GitHub 读取：atom、tags、expanded_assets
 src/lib/backfill.js    历史回填与断口接续
 src/lib/poll.js        轮询、附件抓取、通知文案
+src/lib/unread.js      未读计数、已读锚点、卡片状态点
 src/lib/settings.js    设置项定义、默认值与校验
 src/lib/download.js    下载任务编排，经下载服务落到 runtime/downloader.mjs
 src/lib/download-service.js  与常驻下载服务的双向通信（runtime.fetch）
@@ -73,6 +75,20 @@ pnpm run install:local  # 装进本机宿主
 
 **没有** `app/ui.open-external`：宿主的界面能力白名单里，`external.open` 只允许 `page / widget / settings / function-panel`，不含 `card`，而这面卡在宿主里就是 `card` 槽位。所以卡底的数据来源只作纯文本展示，不做成可点链接。
 
+## 未读提醒
+
+库里比“已读锚点”新的版本数就是未读数。锚点是一个 tag（`state.last_seen_tag`），
+用户停在最新一版时写入；入一版计数就加一，不需要另存一份清单。
+
+那颗点画在两处：宿主卡片页按钮上（`ctx.surfaces.setCardChrome` 的 `activity`），
+和页内“版本”标签上。**后端是唯一写入者**：页面写过的话两边就得互相读对方的
+`revision`，谁落后谁被拒；真相本来就在库里，所以页面只发一句“我看过了”
+（`POST /seen`），点灯灭灯都由后端算。
+
+宿主那边的 chrome 描述是运行态：卡片页面没挂载时写不进去（`POST /activity` 的
+`views` 读数能看出来）。所以人在别的应用里时，真正跨得过去的提醒是系统通知；
+标签上的这颗点管的是“人就停在这张卡上，但没在看最新那一版”。
+
 ## 设置在哪
 
 `contributes.settings` 已撤除：设置不再是宿主设置窗里的一个标签页，而是主页卡顶部“版本 / 设置”切换出来的第二个视图。两个视图读写同一个后端（`GET /settings`、`PUT /settings`），配置的真相在 App 自己的库里。
@@ -82,6 +98,7 @@ pnpm run install:local  # 装进本机宿主
 - 不比对版本号大小，只用 tag 去重。上游 tag 命名不保证单调，比对大小反而会误判
 - `v0.390.0` 在 tags 列表里不存在（`v0.391.2` 的 previousTag 指向它），接续逻辑按“找不到就继续往前”处理
 - `v0.351.5` 往下整段无 digest，属于上游历史数据边界
+- 未读点是宿主的运行态，只在卡片视图活着时能画；页面没挂载时 `POST /activity` 返回 `views: 0`，那一轮提醒只剩系统通知
 
 ## 许可
 

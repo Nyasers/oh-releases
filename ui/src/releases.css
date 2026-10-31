@@ -135,6 +135,26 @@ body.hs-page {
   color: var(--hs-warn-ink);
 }
 
+/*
+ * 「版本」标签上的未读点。
+ *
+ * 与宿主卡片页按钮上那颗点是同一个事实，同一份数据画在两个地方：页面开着的时候
+ * 用户只看得到标签栏这一颗。用 accent 而不是警告色——新版本是常态，不是故障。
+ */
+.or-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.or-tab__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--hs-accent, currentColor);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--hs-accent, currentColor) 20%, transparent);
+}
+
 /* ── 中间滚动区 ───────────────────────────────────────────────────── */
 .or-body {
   flex: 1 1 auto;

@@ -27,6 +27,8 @@ export const DB_FILENAME = "data.db";
 export const STATE_BACKFILL = "backfill_state";
 export const STATE_LAST_ETAG = "last_etag";
 export const STATE_LAST_CHECK_AT = "last_check_at";
+/** 已读锚点：用户最后一次在版本视图里看到库里最新一版时的那个 tag。 */
+export const STATE_LAST_SEEN_TAG = "last_seen_tag";
 
 /**
  * 断口接续表：{ <没有 digest 的 tag>: <它沿 tags 页找到的上一版> }。

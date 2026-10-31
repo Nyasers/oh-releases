@@ -530,7 +530,27 @@ function formatSourceUrl(url) {
  * 所以这里自己承担“这是哪个 App”和那排操作。两个按钮放在第二行右侧，
  * 不占标题行——标题行留给版本状态，带宽更寛。
  */
-function StatusHead({ state, counts, onRefresh, onCheck, refreshing, checking, view, onViewChange }) {
+/**
+ * 「版本」标签。有未读新版本时在标题右边带一颗点。
+ *
+ * 与宿主卡片页按钮上那颗点是同一个事实（库里比已读锚点新的版本数），只是用户
+ * 已经在页面里时只看得到标签栏这一颗。
+ */
+function VersionTabLabel({ unread }) {
+  const count = Number(unread?.count) || 0;
+  if (count <= 0) return "版本";
+  return h(
+    "span",
+    {
+      className: "or-tab",
+      title: count > 1 ? "有 " + count + " 个新版本没看" : "有新版本没看",
+    },
+    "版本",
+    h("span", { className: "or-tab__dot", "aria-hidden": "true" }),
+  );
+}
+
+function StatusHead({ state, counts, unread, onRefresh, onCheck, refreshing, checking, view, onViewChange }) {
   const backfillRunning = state?.backfill?.state === "running";
   const backfillState = state?.backfill_state ?? 0;
   const lastCheck = relativeTime(Number(state?.last_check_at));
@@ -602,7 +622,7 @@ function StatusHead({ state, counts, onRefresh, onCheck, refreshing, checking, v
             { className: "or-head__views" },
             h(Tabs, {
               items: [
-                { value: VIEW_RELEASES, label: "版本" },
+                { value: VIEW_RELEASES, label: h(VersionTabLabel, { unread }) },
                 { value: VIEW_DOWNLOADS, label: "下载" },
                 { value: VIEW_SETTINGS, label: "设置" },
               ],
@@ -626,6 +646,16 @@ function ReleasesCard() {
   const [index, setIndex] = React.useState(0);
   const [details, setDetails] = React.useState({});
   const [appState, setAppState] = React.useState(null);
+  /**
+   * 未读快照：库里比已读锚点新的版本数。真相在后端，这里只是它的镜像，
+   * 用来说「版本」标签要不要带点，以及判断用户此刻是不是已经看到最新一版。
+   */
+  const [unread, setUnread] = React.useState({
+    count: 0,
+    latestTag: null,
+    seenTag: null,
+    baseline: false,
+  });
   const [status, setStatus] = React.useState("loading");
   const [error, setError] = React.useState(null);
   const [detailError, setDetailError] = React.useState(null);
@@ -672,6 +702,8 @@ function ReleasesCard() {
   const indexRef = React.useRef(index);
   indexRef.current = index;
   const seenCountRef = React.useRef(null);
+  const unreadRef = React.useRef(unread);
+  unreadRef.current = unread;
 
   const currentItem = list.items[index] ?? null;
   const currentTag = currentItem?.tag ?? null;
@@ -681,6 +713,7 @@ function ReleasesCard() {
     try {
       const next = await api("state");
       setAppState(next);
+      if (next?.unread) setUnread(next.unread);
       return next;
     } catch (err) {
       return null;
@@ -1223,11 +1256,76 @@ function ReleasesCard() {
     };
   }, [status, loadState, loadPage, mergeList]);
 
+  /**
+   * 页面是否在前台。
+   *
+   * 卡可能挂在后台（切到别的应用时 iframe 还在），React 不因此停渲染。已读判定
+   * 得看人是不是真在看：不可见时到了新版本也照样点亮，不要替人翻过那一页。
+   */
+  const [pageVisible, setPageVisible] = React.useState(() =>
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden",
+  );
+
+  React.useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    const onVisibility = () => setPageVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  /**
+   * 停在最新一版就算看过。
+   *
+   * 判据是「视图在版本、位置是第一版、页面在前台、列表已经就绪」。翻在旧版时
+   * 不算：那一刻用户在看历史，没有理由替他把更新的那些标成已读。
+   *
+   * 「已读」只有后端那一条路：前端不存标记，也不自己算数量，发一个 POST /seen
+   * 让后端把锚点写进库，顺带把宿主卡片页按钮上那颗点灭掉。
+   */
+  const seenSentRef = React.useRef(null);
+  React.useEffect(() => {
+    if (status !== "ready" || view !== VIEW_RELEASES || index !== 0) return;
+    if (!pageVisible) return;
+    const latestTag = list.items[0]?.tag ?? null;
+    if (!latestTag) return;
+    const current = unreadRef.current;
+    // 已经对齐（无未读、且锚点就是这一版）就不必再问一次。
+    if (current?.latestTag === latestTag && Number(current?.count) === 0) return;
+    // 同一个 tag 只发一次：/state 每十秒回来一次，不能每跳一下都写库。
+    if (seenSentRef.current === latestTag) return;
+    seenSentRef.current = latestTag;
+    postJson("seen", {})
+      .then((result) => {
+        if (result?.unread) setUnread(result.unread);
+      })
+      .catch(() => {
+        // 没写成不是用户的错：松开这个门，下次 /state 回来再试一次。
+        if (seenSentRef.current === latestTag) seenSentRef.current = null;
+      });
+  }, [status, view, index, list.items, pageVisible]);
+
+  /**
+   * 未读快照一变，就让后端把卡片页按钮上的点重画一次。
+   *
+   * 后端是那颗点的唯一写入者，页面只报告「快照变了」。页面重载会把宿主的 chrome
+   * 描述带回默认、点也跟着没；而快照会从初值变成库里的真实值，这一跳正好把它补回来。
+   * 已经对齐时后端读一次就返回，不写。
+   */
+  const unreadKey = (Number(unread?.count) || 0) + "|" + (unread?.latestTag ?? "");
+  const unreadKeyRef = React.useRef(null);
+  React.useEffect(() => {
+    if (status !== "ready") return;
+    if (unreadKeyRef.current === unreadKey) return;
+    unreadKeyRef.current = unreadKey;
+    postJson("activity", {}).catch(() => {});
+  }, [status, unreadKey]);
+
   // ---- 渲染
 
   const head = h(StatusHead, {
     state: appState,
     counts: appState?.counts ?? { versions: list.total },
+    unread,
     onRefresh,
     onCheck,
     refreshing,
