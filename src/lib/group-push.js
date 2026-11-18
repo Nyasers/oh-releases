@@ -17,6 +17,7 @@
 import { describeAsset } from "./upstream.js";
 import { groupUploadEnabled } from "./settings.js";
 import {
+  listGroupFiles,
   probeService,
   resolveFolder,
   sendGroupForward,
@@ -338,6 +339,28 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
   }
 
   /**
+   * 群里现有的文件名。一次发版里多份文件共用一份清单，传完一份就作废。
+   *
+   * 拿不到就返回 null：这时候调用方应该回到“信本地记账”，而不是当作群里没有。
+   */
+  let remoteCache = null;
+  async function remoteNames(group, { fresh = false } = {}) {
+    const folder = await folderFor(group);
+    if (!folder.ok) return null;
+    const key = String(group.id) + "/" + String(folder.folderId ?? "");
+    if (!fresh && remoteCache && remoteCache.key === key) return remoteCache.names;
+    const names = await listGroupFiles(sdk, group.id, folder.folderId ?? null);
+    if (names) remoteCache = { key, names };
+    return names;
+  }
+
+  /** 这份文件在群里到底在不在。true / false / null（问不到）。 */
+  async function remoteHas(group, name) {
+    const names = await remoteNames(group);
+    return names ? names.has(name) : null;
+  }
+
+  /**
    * 传一份文件。
    *
    * force 为真时即便库里记着 done 也重传：用户在页面上明确点了这一份，说明他
@@ -352,13 +375,11 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     if (inflight.has(key)) return { ok: true, started: false, already: true, key, message: "这份文件正在传" };
 
     const existing = store.getGroupUpload(tag, name);
-    if (
-      !force &&
-      existing &&
-      existing.state === "done" &&
-      String(existing.groupId) === String(group.id)
-    ) {
-      return { ok: true, skipped: "already-uploaded", tag, name, fileId: existing.fileId };
+    const sameGroup = Boolean(existing) && String(existing.groupId) === String(group.id);
+    // 这份文件在传之前到底在不在群里。库里记 done 也可能早被人删了，所以实际看一眼。
+    const wasPresent = sameGroup && existing.state === "done" ? await remoteHas(group, name) : false;
+    if (!force && sameGroup && existing.state === "done" && wasPresent !== false) {
+      return { ok: true, skipped: "already-uploaded", tag, name, fileId: existing.fileId, wasPresent: true };
     }
 
     const attempts = (existing && String(existing.groupId) === String(group.id) ? existing.attempts : 0) + 1;
@@ -459,7 +480,8 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
           updatedAt: Date.now(),
         });
         progressEvent(tag, name, "done", { fileId });
-        return { ok: true, tag, name, fileId, source, existed: job.result?.existed === true };
+        remoteCache = null;
+        return { ok: true, tag, name, fileId, source, existed: job.result?.existed === true, wasPresent };
       }
       const message =
         job.error ??
@@ -595,9 +617,9 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     const uploaded = results.filter((item) => item.ok && !item.skipped);
     const failed = results.filter((item) => !item.ok);
 
-    // 4. 通知群：只在这次真的传上去东西时发，且这一版在每个群里只发一次——后面补传
-    //    成功的那几份不再重新吆喝一遍，免得群里出现同一版的两张卡。换群发布是另一回事，
-    //    所以钥匙里带群号。
+    // 4. 通知群：只在这次真的传上去东西、且这一版在这个群还没发过卡时发。
+    //    去重靠一条小记录，不靠猜——同一版在同一个群里出现两张卡比少发一张更扰人；
+    //    换群是另一回事，所以钥匙里带群号。文件本身是否已在群里，那边另有群文件校验。
     const announcedKey = "group_announced:" + group.id + ":" + version.tag;
     let announced = null;
     if (group.announce !== false && uploaded.length > 0 && store.getState(announcedKey, null) !== "1") {

@@ -622,9 +622,10 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
     h(SettingsRow, {
       label: "传到哪个群",
       layout: "stacked",
-      hint: online
-        ? "现选一个群。发之前先确认这个群里的人是该收到安装包的。"
-        : "HanaOneBot 上线后才能选群；也可以先在它那边登录，再回来点“刷新群列表”。",
+      hint:
+        online
+          ? "现选一个群。发之前先确认这个群里的人是该收到安装包的。"
+          : "HanaOneBot 上线后才能选群。先到它那边登录，再回来点“刷新群列表”。",
       control: h(
         Inline,
         { gap: "sm", align: "center", wrap: true },
@@ -644,9 +645,7 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
     h(SettingsRow, {
       label: "群里的文件夹",
       layout: "stacked",
-      hint:
-        "安装包传到哪个文件夹。根目录就是直接放在群文件第一层。选不到想要的说明那个文件夹还没建，" +
-        "在 QQ 里建好再点“刷新群列表”；名字对不上时会试一次新建，建不出来就报错，不会默默改成传根目录。",
+      hint: "安装包传到群文件的哪个文件夹。选不到想要的说明还没建。",
       control: h(
         Inline,
         { gap: "sm", align: "center", wrap: true },
@@ -674,9 +673,7 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
     }),
     h(SettingsRow, {
       label: "发送更新内容",
-      hint: group.announce
-        ? "文件传完后发一条合并转发：第一句是这版摘要，之后一条变更一条，最后是本版真传上去的几份（文件名、大小、sha256）。"
-        : "只传文件，不在群里发消息。",
+      hint: group.announce ? "文件传完后在群里发一条合并转发：本版摘要、每条变更、传上去的文件。" : "只传文件，不在群里发消息。",
       control: h(Switch, {
         checked: group.announce !== false,
         onChange: (next) => onPatch({ announce: next }),
@@ -685,25 +682,17 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
     }),
     h(SettingsRow, {
       label: "手动发一次",
-      layout: "stacked",
-      hint:
-        "平时用不上——新版本下完之后自动就发。只有补发、或者上一轮彻底没发出去时，用这里把最新一版重新排上队：" +
-        "传过的也会重传一遍（你点了就是要重传，不是要听一句“已经传过了”）；这一版在这个群已经发过卡就不会再发一张。",
+      hint: pushNote ?? "把最新一版重新发到群。新版本入库后会自动发，这里用于补发。",
       control: h(
-        Inline,
-        { gap: "sm", align: "center", wrap: true },
-        h(
-          Button,
-          {
-            variant: "secondary",
-            size: "sm",
-            loading: pushing,
-            disabled: !online || !group.id || !(group.suffixes ?? []).length,
-            onClick: pushLatest,
-          },
-          "把最新一版发到群",
-        ),
-        pushNote ? h("span", { className: "or-set-muted" }, pushNote) : null,
+        Button,
+        {
+          variant: "secondary",
+          size: "sm",
+          loading: pushing,
+          disabled: !online || !group.id || !(group.suffixes ?? []).length,
+          onClick: pushLatest,
+        },
+        "把最新一版发到群",
       ),
     }),
   );

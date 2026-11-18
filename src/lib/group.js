@@ -25,6 +25,7 @@ export const ACTIONS = {
   uploadCancel: "hana_cancel_upload",
   groupList: "get_group_list",
   rootFiles: "get_group_root_files",
+  filesInFolder: "get_group_files_by_folder",
   createFolder: "create_group_file_folder",
   sendMessage: "send_group_msg",
   sendForward: "send_group_forward_msg",
@@ -188,6 +189,29 @@ export async function uploadJob(sdk, jobId) {
     error: typeof data.error === "string" ? data.error : null,
     target: typeof data.target === "string" ? data.target : null,
   };
+}
+
+/**
+ * 群里到底有哪些文件。
+ *
+ * 库里的 done 只是一份本地记账，群里可以被人删干净。真要判断“要不要再传”，
+ * 只能看群文件本身。folderId 为 null 时列根目录。
+ *
+ * 拿不到时返回 null，调用方据此决定是“信记账”还是“当作不存在”。
+ */
+export async function listGroupFiles(sdk, groupId, folderId) {
+  const params = { group_id: Number(groupId) };
+  if (folderId) params.folder_id = String(folderId);
+  const action = folderId ? ACTIONS.filesInFolder : ACTIONS.rootFiles;
+  const listing = await callAction(sdk, action, params, 20000);
+  if (!listing.ok) return null;
+  const files = Array.isArray(listing.data?.files) ? listing.data.files : [];
+  const names = new Set();
+  for (const item of files) {
+    const name = String(item?.file_name ?? item?.name ?? "").trim();
+    if (name) names.add(name);
+  }
+  return names;
 }
 
 /**

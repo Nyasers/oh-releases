@@ -53,11 +53,24 @@ function makeSdk({
   createFolderOk = false,
   failMessageAt = 0,
   failForward = false,
+  filesByFolder = {},
 } = {}) {
   const calls = [];
   const counters = new Map();
   let remainingPollFailures = pollFailures;
   let messageCount = 0;
+  // 群文件是真实的：传完一份就多一份，被人删了就没了。发卡与去重都看它。
+  const remote = new Map();
+  const filesOf = (folder) => {
+    const key = String(folder ?? "");
+    if (!remote.has(key)) remote.set(key, new Set());
+    return remote.get(key);
+  };
+  for (const [folder, names] of Object.entries(filesByFolder)) {
+    for (const name of names) filesOf(folder).add(name);
+  }
+  const jobTarget = new Map();
+  const listOf = (folder) => ({ status: "ok", retcode: 0, data: { files: [...filesOf(folder)].map((file_name) => ({ file_name })) } });
   return {
     calls,
     bus: {
@@ -68,7 +81,10 @@ function makeSdk({
           return { ok: true, online: true, loginState: "online", uin: 1161722058, nickname: "NeNeko" };
         }
         if (payload.method === "call" && payload.action === "get_group_root_files") {
-          return { status: "ok", retcode: 0, data: { files: [], folders } };
+          return { status: "ok", retcode: 0, data: { ...listOf(null).data, folders } };
+        }
+        if (payload.method === "call" && payload.action === "get_group_files_by_folder") {
+          return listOf(payload.params.folder_id);
         }
         if (payload.method === "call" && payload.action === "create_group_file_folder") {
           if (!createFolderOk) {
@@ -81,6 +97,7 @@ function makeSdk({
             return { status: "failed", retcode: 1503, data: null, error: startError };
           }
           const jobId = "job-" + (calls.length + 1);
+          jobTarget.set(jobId, { name: payload.params.name, folder: payload.params.folder ?? "" });
           return {
             status: "ok",
             retcode: 0,
@@ -100,6 +117,10 @@ function makeSdk({
           const index = counters.get(jobId) ?? 0;
           const state = plan[Math.min(index, plan.length - 1)];
           counters.set(jobId, index + 1);
+          if (state === "done") {
+            const target = jobTarget.get(jobId);
+            if (target) filesOf(target.folder).add(target.name);
+          }
           return {
             status: "ok",
             retcode: 0,
@@ -255,29 +276,51 @@ async function main() {
   });
 
   await scenario("2. 再跑一次：跳过已传的，不再刷屏", async ({ store }) => {
+    const sdk = makeSdk();
     const deps = {
-      sdk: makeSdk(),
+      sdk,
       store,
       getSettings: () => settingsWithGroup(),
       ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
     };
     await createGroupPusher(deps).pushVersion(VERSION, { source: "auto" });
 
-    const sdk = makeSdk();
-    const out = await createGroupPusher({ ...deps, sdk }).pushVersion(VERSION, { source: "auto" });
+    const before = sdk.calls.length;
+    const out = await createGroupPusher(deps).pushVersion(VERSION, { source: "auto" });
+    const actions = sdk.calls.slice(before).map((call) => call.payload.action);
     check("没有新上传", out.uploaded.length === 0, JSON.stringify(out.uploaded));
-    check("没有发转发也没发文字", !sdk.calls.some((call) => call.payload.action === "send_group_forward_msg" || call.payload.action === "send_group_msg"));
-    check("没有重新入队", !sdk.calls.some((call) => call.payload.action === "hana_upload_group_file"));
+    check("没有发转发也没发文字", !actions.includes("send_group_forward_msg") && !actions.includes("send_group_msg"));
+    check("没有重新入队", !actions.includes("hana_upload_group_file"));
 
     // 手动发一版不是“确认一下”，是“重传”：已传过的也要再上去一遍。
-    const manualSdk = makeSdk();
-    const manual = await createGroupPusher({ ...deps, sdk: manualSdk }).pushVersion(VERSION, {
-      source: "manual",
-      force: true,
-    });
+    const manualBefore = sdk.calls.length;
+    const manual = await createGroupPusher(deps).pushVersion(VERSION, { source: "manual", force: true });
+    const manualActions = sdk.calls.slice(manualBefore).map((call) => call.payload.action);
     check("手动发会重传已传过的", manual.uploaded.length === 2, JSON.stringify(manual.uploaded));
     check("手动发不跳过任何一份", !manual.results.some((item) => item.skipped), JSON.stringify(manual.results));
-    check("手动发仍然只吆喝一次", !manualSdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check("手动发仍然只吆喝一次", !manualActions.includes("send_group_forward_msg"));
+  });
+
+  await scenario("2b. 群文件被删了：库里记着 done 也重传", async ({ store }) => {
+    const settings = settingsWithGroup({ suffixes: ["exe"] });
+    const first = makeSdk();
+    await createGroupPusher({
+      sdk: first,
+      store,
+      getSettings: () => settings,
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    }).pushVersion(VERSION, { source: "auto" });
+    check("库里记成 done", store.getGroupUpload("v1.2.3", "HanaAgent-Setup-1.2.3.exe")?.state === "done");
+
+    // 换一个“群文件已经被清空”的协议端：本地还记着 done，但群里没了。
+    const empty = makeSdk();
+    const out = await createGroupPusher({
+      sdk: empty,
+      store,
+      getSettings: () => settings,
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    }).pushVersion(VERSION, { source: "auto" });
+    check("看群文件，不盲信记账，重传了", out.uploaded.length === 1, JSON.stringify(out.uploaded));
   });
 
   await scenario("3. 入队就被拒（QQ 掉线）", async ({ store }) => {
@@ -469,23 +512,29 @@ async function main() {
     const first = makeSdk();
     const base = {
       store,
+      sdk: first,
       ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
     };
-    await createGroupPusher({ ...base, sdk: first, getSettings: () => settingsWithGroup({ suffixes: ["exe"] }) }).pushVersion(VERSION, {
+    await createGroupPusher({ ...base, getSettings: () => settingsWithGroup({ suffixes: ["exe"] }) }).pushVersion(VERSION, {
       source: "auto",
     });
     check("第一次发了转发", first.calls.some((call) => call.payload.action === "send_group_forward_msg"));
     check("库里记下已通知", store.getState("group_announced:995019322:v1.2.3", null) === "1");
 
     // 后来把 zip 也勾上了：补传成功，但不再重发一张卡。
-    const second = makeSdk();
+    const second = first;
+    const mark = second.calls.length;
     const out = await createGroupPusher({
       ...base,
       sdk: second,
       getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
     }).pushVersion(VERSION, { source: "retry" });
     check("补传了 zip", out.uploaded.length === 1 && out.uploaded[0].includes(".zip"), JSON.stringify(out.uploaded));
-    check("没有再发转发", !second.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check(
+      "没有再发转发",
+      !second.calls.slice(mark).some((call) => call.payload.action === "send_group_forward_msg"),
+      JSON.stringify(second.calls.slice(mark).map((call) => call.payload.action)),
+    );
 
     // 换一个群发布：同一版在新群里也该有那张卡。
     const third = makeSdk();
