@@ -222,6 +222,11 @@ async function main() {
     const nodes = forward?.payload?.params?.messages ?? [];
     check("节点数 = 概览 + 新功能 + 修复 + Assets", nodes.length === 4, "实际 " + nodes.length);
     check("节点作者是机器人自己", nodes.every((node) => node.data.uin === 1161722058), JSON.stringify(nodes.map((n) => n.data.uin)));
+    check(
+      "每个节点的名字都是昵称，不用 name 字段做表述",
+      nodes.every((node) => node.data.name === "NeNeko"),
+      JSON.stringify(nodes.map((n) => n.data.name)),
+    );
 
     const overview = nodes[0]?.data?.content?.[0]?.data?.text ?? "";
     check("第一条是版本与摘要", overview.startsWith("HanaAgent 1.2.3") && overview.includes("修了三处崩溃，换了新图标。"), overview);

@@ -136,9 +136,9 @@ function nodesFor({ name, uin, header, lines }) {
  *   2. 新功能 / 修复 / 改进 / 迁移，各一条（有才发）
  *   3. 最后一节 Assets：**实际上传成功的那几份**，文件名 + 大小 + sha256
  *
- * 作者就是机器人自己：节点里同时带 uin 和 name，手机端会拿 uin 去解析真实昵称，
- * 所以不靠节点名叫什么撑语义——分节标签写在正文第一行。桌面端读 name，也给它
- * 一个分节标签，两边都不别扭。
+ * 作者就是机器人自己：每个节点的 name 都写它的昵称，不拿这个字段做表述。手机端会拿
+ * uin 去解析真实昵称，桌面端读 name——两边显示的本来就是同一个名字。本节是什么，
+ * 靠正文第一行的分节标签。
  */
 export function buildReleaseNodes({
   tag,
@@ -176,7 +176,7 @@ export function buildReleaseNodes({
   if (counts.length) overview.push("", counts.join(" · "));
   if (overview.length) {
     nodes.push({
-      name: label ? name + " " + label : name,
+      name,
       uin,
       text: clampText(overview.join("\n"), NODE_TEXT_MAX),
     });
@@ -200,7 +200,7 @@ export function buildReleaseNodes({
     });
     nodes.push(
       ...nodesFor({
-        name: KIND_LABEL[kind] ?? kind,
+        name,
         uin,
         header: "【" + (KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条】",
         lines,
@@ -219,7 +219,7 @@ export function buildReleaseNodes({
     });
     nodes.push(
       ...nodesFor({
-        name: "Assets",
+        name,
         uin,
         header: "【Assets · " + uploaded.length + " 个文件】",
         lines,
