@@ -24,8 +24,9 @@ export const ACTIONS = {
   uploadJob: "hana_get_upload_job",
   uploadCancel: "hana_cancel_upload",
   groupList: "get_group_list",
+  rootFiles: "get_group_root_files",
+  createFolder: "create_group_file_folder",
   sendMessage: "send_group_msg",
-  sendForward: "send_group_forward_msg",
 };
 
 /**
@@ -144,9 +145,11 @@ export async function listGroups(sdk) {
  * 有完整文件系统权限。给 http URL 也能传，但那会在入队前把整份文件下载进内存，
  * 30 秒的桥撑不住，所以调用方应当先自己下好再指路径。
  */
-export async function startUpload(sdk, { groupId, file, name }) {
+export async function startUpload(sdk, { groupId, file, name, folder }) {
   const params = { group_id: Number(groupId), file };
   if (name) params.name = name;
+  // folder 接受目录 id（/xxx）或名字；给名字时协议端自己反查，这里优先给 id。
+  if (folder) params.folder = folder;
   const result = await callAction(sdk, ACTIONS.uploadStart, params, 30000);
   if (!result.ok) return result;
   const data = result.data && typeof result.data === "object" ? result.data : {};
@@ -186,6 +189,60 @@ export async function uploadJob(sdk, jobId) {
   };
 }
 
+/**
+ * 群文件根目录下的文件夹列表。设置页拿它当选项，发版时拿它把名字换成 id。
+ * 拿不到不报错：调用方只需要知道“一个也没拿到”。
+ */
+export async function listFolders(sdk, groupId) {
+  const listing = await callAction(sdk, ACTIONS.rootFiles, { group_id: Number(groupId) }, 20000);
+  if (!listing.ok) return { ok: false, code: listing.code ?? "FOLDER_LIST_FAILED", message: listing.message ?? "拿不到群文件目录", folders: [] };
+  const folders = Array.isArray(listing.data?.folders) ? listing.data.folders : [];
+  return {
+    ok: true,
+    folders: folders
+      .map((item) => ({ id: String(item?.folderId ?? ""), name: String(item?.name ?? "").trim() }))
+      .filter((item) => item.id && item.name),
+  };
+}
+
+/**
+ * 把文件传到群文件夹里。
+ *
+ * 设置里只填文件夹**名字**，所以每次发版前先拿根目录列表把名字换成 id：名字跨次
+ * 稳定，id 不一定。名字对不上时尝试新建一份；新建被拒（需要管理员，或者协议端
+ * 这边 0x6d7 暂时拿不到授权）就如实报错，不默默改成传根目录。
+ */
+export async function resolveFolder(sdk, groupId, folderName) {
+  const name = String(folderName ?? "").trim();
+  if (!name) return { ok: true, folderId: null, name: "" };
+
+  const listing = await callAction(sdk, ACTIONS.rootFiles, { group_id: Number(groupId) }, 20000);
+  if (!listing.ok) {
+    return { ok: false, code: "FOLDER_LIST_FAILED", message: "拿不到群文件目录：" + (listing.message ?? "") };
+  }
+  const folders = Array.isArray(listing.data?.folders) ? listing.data.folders : [];
+  const hit = folders.find((item) => String(item?.name ?? "").trim() === name);
+  if (hit && hit.folderId) return { ok: true, folderId: String(hit.folderId), name };
+
+  const created = await callAction(sdk, ACTIONS.createFolder, { group_id: Number(groupId), name }, 25000);
+  if (!created.ok) {
+    return {
+      ok: false,
+      code: "FOLDER_MISSING",
+      message:
+        "群里没有文件夹「" +
+        name +
+        "」，新建也没成功（" +
+        (created.message ?? "未知原因") +
+        "）。先把文件夹建好，或把设置里的文件夹清空传根目录。",
+    };
+  }
+  const folderId = created.data?.folderId ?? created.data?.folder_id ?? null;
+  return folderId
+    ? { ok: true, folderId: String(folderId), name, created: true }
+    : { ok: false, code: "FOLDER_MISSING", message: "新建了文件夹，但没拿到它的 id" };
+}
+
 /** 在群里发一段文字。 */
 export async function sendGroupText(sdk, groupId, text) {
   const content = String(text ?? "").trim();
@@ -198,49 +255,4 @@ export async function sendGroupText(sdk, groupId, text) {
   );
   if (!result.ok) return result;
   return { ok: true, messageId: Number(result.data?.message_id) || null };
-}
-
-/**
- * 在群里发一条合并转发。
- *
- * `nodes` 是 `{ name, uin, text }`：节点名只能自己给（转发不靠真实用户发言，
- * 每节的作者就是发这条的机器人），所以调用方必须提供一个正的 uin——协议端
- * 会拿它当成节点发送者，也给不出时就只能退成普通文字。
- */
-export async function sendGroupForward(sdk, groupId, nodes) {
-  const list = Array.isArray(nodes) ? nodes : [];
-  if (list.length === 0) return { ok: true, skipped: true };
-  const messages = list.map((node) => ({
-    type: "node",
-    data: {
-      name: String(node.name ?? "").slice(0, 40) || "HanaAgent",
-      uin: Number(node.uin),
-      content: [{ type: "text", data: { text: String(node.text ?? "") } }],
-    },
-  }));
-  const result = await callAction(sdk, ACTIONS.sendForward, { group_id: Number(groupId), messages }, 30000);
-  if (!result.ok) return result;
-  return {
-    ok: true,
-    resId: typeof result.data?.res_id === "string" ? result.data.res_id : null,
-    messageId: Number(result.data?.message_id) || null,
-  };
-}
-
-/**
- * 按模板渲染发群那句话。
- *
- * 占位符只有四个，不做表达式、不递归替换：模板来自设置页，是个文本字段，
- * 不该有执行语义。未知占位符原样留着，用户能看出自己写错了。
- */
-export function renderMessage(template, { version, tag, files, summary }) {
-  const vars = {
-    version: version || tag || "",
-    tag: tag || "",
-    files: Array.isArray(files) ? files.join("\n") : String(files ?? ""),
-    summary: summary || "",
-  };
-  return String(template ?? "").replace(/\{(version|tag|files|summary)\}/g, (whole, key) =>
-    Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : whole,
-  );
 }

@@ -29,17 +29,6 @@ export const INTERVAL_PRESETS = [1800, 3600, 21600, 86400];
 export const DEFAULT_INTERVAL_SEC = 21600;
 
 /**
- * 发版到群时默认发的那句话。
- *
- * 占位符：{version} 版本号（没有时用 tag）、{tag}、{files} 文件名列表、
- * {summary} 这一版的中文摘要。留空表示只传文件、不发文字。
- */
-export const DEFAULT_GROUP_MESSAGE = "HanaAgent {version} 已发布，安装包已传到群文件：\n{files}";
-
-/** 提示文字的长度上限：QQ 单条消息装得下更多，但一段话太长就没人读了。 */
-export const GROUP_MESSAGE_MAX = 600;
-
-/**
  * 默认落点：App 自己的数据目录下的 downloads。
  *
  * 用 dataDir 而不是用户主目录：这是宿主分配给 App 的目录，一定存在、一定可写，
@@ -68,9 +57,10 @@ export function defaultSettings(dataDir) {
     mirrorProbe: null,
     // 总连接数：所有下载任务加起来的并发连接上限。
     poolLimit: 8,
-    // 发版到 QQ 群：要传到哪个群、传哪几种后缀、附一句什么话。
+    // 发版到 QQ 群：要传到哪个群、哪个文件夹、传哪几种后缀。
     // id 为空表示没开这项功能，与 suffixes 是否为空一起决定“要不要传”。
-    group: { id: "", name: "", suffixes: [], message: DEFAULT_GROUP_MESSAGE },
+    // folder 为空就传群文件根目录。群里的文案不存配置：它整份来自 digest。
+    group: { id: "", name: "", folder: "", suffixes: [] },
   };
 }
 
@@ -227,25 +217,25 @@ export function validateSettings(dataDir, input, base = defaultSettings(dataDir)
     if (input.group.name !== undefined) {
       next.name = typeof input.group.name === "string" ? input.group.name.trim().slice(0, 80) : "";
     }
+    if (input.group.folder !== undefined) {
+      if (typeof input.group.folder !== "string") {
+        return reject("group.folder", "群文件夹名必须是字符串");
+      }
+      const folder = input.group.folder.trim();
+      if (folder.length > 40) return reject("group.folder", "群文件夹名最多 40 个字");
+      if (/[\\/]/.test(folder)) return reject("group.folder", "群文件夹名不能含斜杠，它只比名字，不认路径");
+      next.folder = folder;
+    }
     if (input.group.suffixes !== undefined) {
       const parsed = normalizeSuffixList(input.group.suffixes, "group.suffixes", 32);
       if (!parsed.ok) return parsed;
       next.suffixes = parsed.value;
     }
-    if (input.group.message !== undefined) {
-      if (typeof input.group.message !== "string") {
-        return reject("group.message", "附带文字必须是字符串");
-      }
-      if (input.group.message.length > GROUP_MESSAGE_MAX) {
-        return reject("group.message", "附带文字最多 " + GROUP_MESSAGE_MAX + " 字");
-      }
-      next.message = input.group.message;
-    }
     out.group = {
       id: typeof next.id === "string" ? next.id : "",
       name: typeof next.name === "string" ? next.name : "",
+      folder: typeof next.folder === "string" ? next.folder : "",
       suffixes: Array.isArray(next.suffixes) ? next.suffixes : [],
-      message: typeof next.message === "string" ? next.message : DEFAULT_GROUP_MESSAGE,
     };
   }
 
@@ -350,8 +340,8 @@ export function readSettings(store, dataDir) {
       // 群号坏掉就当没配：拿一串乱七八糟的号码去发消息只会得到一个失败。
       id: /^\d{5,12}$/.test(id) ? id : "",
       name: typeof group.name === "string" ? group.name.slice(0, 80) : "",
+      folder: typeof group.folder === "string" ? group.folder.slice(0, 40) : "",
       suffixes,
-      message: typeof group.message === "string" ? group.message : DEFAULT_GROUP_MESSAGE,
     };
   }
   return out;

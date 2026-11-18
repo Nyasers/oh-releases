@@ -36,7 +36,7 @@ import {
 } from "./lib/download-service.js";
 import { createJobs, downloadKey } from "./lib/jobs.js";
 import { createGroupPusher } from "./lib/group-push.js";
-import { listGroups, probeService } from "./lib/group.js";
+import { listFolders, listGroups, probeService } from "./lib/group.js";
 import { ensureAssets, notificationFor, pollOnce, readAssetsKnown } from "./lib/poll.js";
 import {
   MIN_INTERVAL_SEC,
@@ -582,6 +582,7 @@ export default defineApp(async (sdk) => {
   /** 读服务状态与群列表。force 为真时绕过缓存。 */
   async function groupSnapshot({ force = false } = {}) {
     const service = await probeService(sdk);
+    const settings = currentSettings().group;
     let groups = null;
     let groupsError = null;
     if (service.reachable && service.online) {
@@ -597,7 +598,17 @@ export default defineApp(async (sdk) => {
         }
       }
     }
-    return { service, groups, groupsError, settings: currentSettings().group };
+
+    // 群文件里的文件夹：设置页拿它当选项，不然名字只能靠手敲，敲错一个字符就传错地方。
+    let folders = null;
+    let foldersError = null;
+    if (service.reachable && service.online && /^\d{5,12}$/.test(settings.id)) {
+      const listed = await listFolders(sdk, settings.id);
+      if (listed.ok) folders = listed.folders;
+      else foldersError = { code: listed.code ?? "FOLDER_LIST_FAILED", message: listed.message ?? "拿不到群文件夹" };
+    }
+
+    return { service, groups, groupsError, folders, foldersError, settings };
   }
 
   /**

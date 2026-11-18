@@ -11,7 +11,6 @@ import {
   SettingsSection,
   SettingsStack,
   Tabs,
-  TextArea,
   TextInput,
 } from "@hana/app-sdk/components";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
@@ -73,7 +72,6 @@ const FIELD_LABEL = {
   group: "发到群",
   "group.id": "群号",
   "group.suffixes": "传到群的安装包",
-  "group.message": "群里那句话",
 };
 
 function fieldLabel(field) {
@@ -510,9 +508,17 @@ function AssetSuffixRow({ title, hintIdle, hintActive, emptyHint, choices, selec
  */
 function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing, onOpenHanaOneBot }) {
   const groups = Array.isArray(service?.groups) ? service.groups : [];
+  const folders = Array.isArray(service?.folders) ? service.folders : [];
   const reachable = service?.service?.reachable === true;
   const online = service?.service?.online === true;
   const currentId = group.id || "";
+
+  const folderOptions = [{ value: "", label: "根目录" }];
+  for (const item of folders) folderOptions.push({ value: item.name, label: item.name });
+  // 已选但不在列表里（刚建、或列表没拉回来）：补一条，不然控件显示空白。
+  if (group.folder && !folders.some((item) => item.name === group.folder)) {
+    folderOptions.push({ value: group.folder, label: group.folder });
+  }
 
   const options = [{ value: "", label: "不传到任何群" }];
   for (const item of groups) {
@@ -607,6 +613,28 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
         h(Button, { variant: "ghost", size: "sm", loading: refreshing, onClick: onRefresh }, "刷新群列表"),
       ),
     }),
+    h(SettingsRow, {
+      label: "群里的文件夹",
+      layout: "stacked",
+      hint:
+        "安装包传到哪个文件夹。根目录就是直接放在群文件第一层。选不到想要的说明那个文件夹还没建，" +
+        "在 QQ 里建好再点“刷新群列表”；名字对不上时会试一次新建，建不出来就报错，不会默默改成传根目录。",
+      control: h(
+        Inline,
+        { gap: "sm", align: "center", wrap: true },
+        h(Select, {
+          options: folderOptions,
+          value: group.folder || "",
+          onChange: (next) => onPatch({ folder: next }),
+          ariaLabel: "群里的文件夹",
+          className: "or-set-groupselect",
+          disabled: !reachable,
+        }),
+        service?.foldersError
+          ? h("span", { className: "or-set-muted" }, "文件夹列表没拿到：" + service.foldersError.message)
+          : null,
+      ),
+    }),
     h(AssetSuffixRow, {
       title: "传到群的安装包",
       hintIdle: "不会自动传任何文件。",
@@ -617,20 +645,18 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
       onChange: (next) => onPatch({ suffixes: next }),
     }),
     h(SettingsRow, {
-      label: "转发里的开场文字",
+      label: "群里的话",
       layout: "stacked",
       hint:
-        "文件传完后发一条合并转发：这一条是它的第一张，后面每种变更类型各一节。" +
-        "占位符：{version} {tag} {files} {summary}；留空就只发变更内容，没有可发的就不发。",
-      control: h(TextArea, {
-        value: group.message,
-        onChange: (event) => onPatch({ message: event.target.value }, { debounce: true }),
-        rows: 3,
-        spellCheck: false,
-        placeholder: "HanaAgent {version} 已发布，安装包已传到群文件：\n{files}",
-        "aria-label": "发群时附带的话",
-        className: "or-set-msgarea",
-      }),
+        "文件传完后机器人自己在群里发几条文字：版本与摘要、新功能 / 修复 / 改进 / 迁移各一条，" +
+        "最后一条是 Assets 清单。内容全来自 digest，不另外存配置。",
+      control: h(
+        "div",
+        { className: "or-set-muted" },
+        "开场：HanaAgent <版本>、发布于、上一版、摘要、各类条数",
+        h("br"),
+        "结尾：Assets · N 个文件（文件名与大小）",
+      ),
     }),
   );
 }
@@ -654,7 +680,7 @@ export function SettingsPanel({ onSaved }) {
   const [mirror, setMirror] = React.useState("");
   const [mirrorProbe, setMirrorProbe] = React.useState(null);
   // 发到群：群号 / 群名 / 要传的后缀 / 附带那句话
-  const [group, setGroup] = React.useState({ id: "", name: "", suffixes: [], message: "" });
+  const [group, setGroup] = React.useState({ id: "", name: "", folder: "", suffixes: [], message: "" });
   // HanaOneBot 的服务状态与群列表（直接拿后端探好的结果）
   const [groupService, setGroupService] = React.useState(null);
   const [groupRefreshing, setGroupRefreshing] = React.useState(false);
@@ -700,6 +726,7 @@ export function SettingsPanel({ onSaved }) {
       setGroup({
         id: typeof saved.id === "string" ? saved.id : "",
         name: typeof saved.name === "string" ? saved.name : "",
+        folder: typeof saved.folder === "string" ? saved.folder : "",
         suffixes: Array.isArray(saved.suffixes) ? saved.suffixes : [],
         message: typeof saved.message === "string" ? saved.message : "",
       });
