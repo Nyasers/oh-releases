@@ -677,7 +677,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
     }),
     h(SettingsRow, {
       label: "手动发一次",
-      hint: pushNote ?? "把最新一版重新发到群。缺的文件会先补下载，下好再传。",
+      hint: pushNote ?? "把最新一版重新发到群。缺的文件会先补下载、已传的不重传；卡会重发一张。",
       control: h(
         Button,
         {

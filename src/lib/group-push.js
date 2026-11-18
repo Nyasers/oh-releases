@@ -647,8 +647,8 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
 
     const results = [];
     for (const asset of assets) {
-      // 手动发一版不跳过已传过的：用户主动点了，就是要重传，不是要“确认一下”。
-      results.push(await pushAsset(version.tag, asset.name, { source, force }));
+      // 上传始终去重：群里有就不动。force 只管“卡要不要重发”，不管传。
+      results.push(await pushAsset(version.tag, asset.name, { source }));
     }
 
     const uploaded = results.filter((item) => item.ok && !item.skipped);
@@ -660,12 +660,11 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     const names = assets.map((asset) => asset.name);
     const complete = await groupHasAll(group, names);
     const announcedKey = "group_announced:" + group.id + ":" + version.tag;
+    const alreadyAnnounced = store.getState(announcedKey, null) === "1";
     let announced = null;
     const ready = complete === true || (complete === null && uploaded.length > 0);
-    if (ready && store.getState(announcedKey, null) === "1") {
-      // 这一版在这个群已经发过卡，补传不再重发。
-      announced = null;
-    } else if (group.announce !== false && ready) {
+    if (ready && group.announce !== false && (!alreadyAnnounced || force)) {
+      // force 只在这里生效：手动发一版时即便发过卡也再发一张，但文件一份不重传。
       announced = await announce({
         version,
         group,

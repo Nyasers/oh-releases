@@ -292,13 +292,13 @@ async function main() {
     check("没有发转发也没发文字", !actions.includes("send_group_forward_msg") && !actions.includes("send_group_msg"));
     check("没有重新入队", !actions.includes("hana_upload_group_file"));
 
-    // 手动发一版不是“确认一下”，是“重传”：已传过的也要再上去一遍。
+    // 手动发一版不是重传：已传的不动，但卡要重发一张。
     const manualBefore = sdk.calls.length;
     const manual = await createGroupPusher(deps).pushVersion(VERSION, { source: "manual", force: true });
     const manualActions = sdk.calls.slice(manualBefore).map((call) => call.payload.action);
-    check("手动发会重传已传过的", manual.uploaded.length === 2, JSON.stringify(manual.uploaded));
-    check("手动发不跳过任何一份", !manual.results.some((item) => item.skipped), JSON.stringify(manual.results));
-    check("手动发仍然只吆喝一次", !manualActions.includes("send_group_forward_msg"));
+    check("手动发不重传已传的", manual.uploaded.length === 0, JSON.stringify(manual.uploaded));
+    check("手动发跳过全部文件", manual.results.every((item) => item.skipped), JSON.stringify(manual.results));
+    check("手动发重发一张卡", manualActions.includes("send_group_forward_msg"), JSON.stringify(manualActions));
   });
 
   await scenario("2b. 群文件被删了：库里记着 done 也重传", async ({ store }) => {
