@@ -136,6 +136,10 @@ async function ensureService(sdk, dataDir, { poolLimit } = {}) {
           profile: "local-machine",
           // local-machine 强制要求 external：它没有网络隔离，声明必须如实。
           network: "external",
+          // scope 写死 app：宿主的 App 侧 proxy 会给“非 app 作用域”的 start 自动
+          // 塞一个 callToken（用来解析会话作用域），而 local-machine 明确拒收
+          // callToken。不写这一行，从工具调用里发起的下载会直接失败。
+          scope: "app",
           cwd: path.join(dataDir, ".runtime-tmp"),
           args: [String(port), READY_MARKER],
           service: { port, readyMarker: READY_MARKER },

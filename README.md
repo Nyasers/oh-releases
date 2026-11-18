@@ -124,6 +124,7 @@ pnpm run install:local  # 装进本机宿主
 ## 已知边界
 
 - 不比对版本号大小，只用 tag 去重。上游 tag 命名不保证单调，比对大小反而会误判
+- `runtime.start` 必须带 `scope: "app"`：宿主的 App 侧 proxy 会给「非 app 作用域」的 start 自动塞一个 `callToken`（用来解析会话作用域），而 `local-machine` 明确拒收 `callToken`，于是从工具调用里发起的下载会直接报 “Local-machine execution does not accept readRoots, writeRoots, callToken, or taskId scope inputs.”。这一行不是可选项
 - `v0.390.0` 在 tags 列表里不存在（`v0.391.2` 的 previousTag 指向它），接续逻辑按“找不到就继续往前”处理
 - `v0.351.5` 往下整段无 digest，属于上游历史数据边界
 - 未读点是宿主的运行态，只在卡片视图活着时能画；页面没挂载时 `POST /activity` 返回 `views: 0`，那一轮提醒只剩系统通知
