@@ -647,6 +647,7 @@ export default defineApp(async (sdk) => {
    * 跟谁抢位置，放后台单跑更合理。
    */
   async function downloadWithRetry({ tag, name }) {
+    markPending(tag, name, { attempts: 0, nextAt: 0 });
     const started = await startDownloadJob({ tag, name, source: "auto" });
     let first;
     if (!started.ok || !started.done) {
@@ -659,7 +660,12 @@ export default defineApp(async (sdk) => {
         : { ok: false, code: result?.code ?? null, error: messageOf(result?.error) };
     }
 
-    if (first.ok || !isRetryableFailure(first)) {
+    if (first.ok) {
+      clearPending(tag, name);
+      return { ...first, attempts: 1 };
+    }
+    if (!isRetryableFailure(first)) {
+      clearPending(tag, name);
       return { ...first, attempts: 1 };
     }
 
@@ -672,10 +678,12 @@ export default defineApp(async (sdk) => {
     const work = (async () => {
       const next = attempt + 1;
       if (next > AUTO_DOWNLOAD_ATTEMPTS) {
+        clearPending(tag, name);
         await notifyAutoDownloadFailed([{ tag, name, error: last.error }]);
         return;
       }
       const delay = autoRetryDelay(attempt);
+      markPending(tag, name, { attempts: attempt, nextAt: Date.now() + delay });
       logWarn(
         "自动下载 " +
           tag +
@@ -702,7 +710,14 @@ export default defineApp(async (sdk) => {
           : { ok: false, code: result?.code ?? null, error: messageOf(result?.error) };
       }
 
-      if (outcome.ok || !isRetryableFailure(outcome)) return;
+      if (outcome.ok) {
+        clearPending(tag, name);
+        return;
+      }
+      if (!isRetryableFailure(outcome)) {
+        clearPending(tag, name);
+        return;
+      }
       await scheduleRetry({ tag, name, attempt: next, last: outcome });
     })().catch((error) => logWarn("自动下载重试链断了：" + messageOf(error)));
 
@@ -710,9 +725,131 @@ export default defineApp(async (sdk) => {
     work.finally(() => retryQueue.delete(work));
   }
 
+  /**
+   * 自动下载的待办台账（存库，不存内存）。
+   *
+   * 重试链本身活在进程里：App 一重载就断，那份文件就永远停在原处。所以哪几份还
+   * 没落地、试过几次、下次什么时候再试，得写在库里；重启后接着用同一套退避。
+   */
+  const PENDING_KEY = "auto_download_pending";
+
+  function readPending() {
+    const raw = store.getState(PENDING_KEY, null);
+    if (typeof raw !== "string" || !raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function writePending(next) {
+    const keys = Object.keys(next);
+    store.setState(PENDING_KEY, keys.length ? JSON.stringify(next) : null);
+  }
+
+  function markPending(tag, name, patch = {}) {
+    const book = readPending();
+    const key = tag + "/" + name;
+    book[key] = { tag, name, attempts: 0, nextAt: 0, ...(book[key] ?? {}), ...patch };
+    writePending(book);
+  }
+
+  function clearPending(tag, name) {
+    const book = readPending();
+    const key = tag + "/" + name;
+    if (!book[key]) return;
+    delete book[key];
+    writePending(book);
+  }
+
+  /** 这份到底落地了没有：先看内存账簿，再看下载服务自己的快照。 */
+  async function isLanded(tag, name, serviceRows) {
+    const key = downloadKey(tag, name);
+    if (jobs.listDownloads().some((row) => row.key === key && row.state === "completed" && row.path)) return true;
+    const row = serviceRows ? serviceRows.get(key) : null;
+    return Boolean(row && row.state === "completed" && row.path);
+  }
+
+  /**
+   * 把被中断的自动下载接上。
+   *
+   * 进程重启、宿主重载、下载服务掉线，都能让一份文件的下载“停在半路”：内存
+   * 里的重试链没了，谁也不会再去碰它。这里按同一套退避接着试：下一文到点才
+   * 动手，次数用完就销账并通知，不无限循环。
+   */
+  let resuming = false;
+  async function resumeInterruptedDownloads() {
+    if (resuming) return;
+    const book = readPending();
+    const entries = Object.values(book);
+    if (!entries.length) return;
+    resuming = true;
+    try {
+      let serviceRows = null;
+      try {
+        const snapshot = await serviceStatus(sdk, dataDir, { poolLimit: Number(currentSettings().poolLimit) });
+        serviceRows = new Map((snapshot.downloads ?? []).map((row) => [row.key, row]));
+      } catch {
+        serviceRows = null;
+      }
+
+      for (const entry of entries) {
+        const tag = typeof entry.tag === "string" ? entry.tag : "";
+        const name = typeof entry.name === "string" ? entry.name : "";
+        if (!tag || !name) {
+          clearPending(tag, name);
+          continue;
+        }
+        const key = downloadKey(tag, name);
+        if (await isLanded(tag, name, serviceRows)) {
+          clearPending(tag, name);
+          continue;
+        }
+        // 正在跑就别插手。
+        if (jobs.isDownloadRunning(key) || serviceRows?.get(key)?.state === "running") continue;
+
+        const attempts = Number(entry.attempts) || 0;
+        const nextAt = Number(entry.nextAt) || 0;
+        if (Date.now() < nextAt) continue;
+        if (attempts >= AUTO_DOWNLOAD_ATTEMPTS) {
+          clearPending(tag, name);
+          await notifyAutoDownloadFailed([{ tag, name, error: "多次中断后放弃" }]);
+          continue;
+        }
+
+        // 刚发现被中断的那一份先等一下再动：开机、重载那几秒网往往还没就舏。
+        if (attempts === 0) {
+          const wait = autoRetryDelay(1);
+          markPending(tag, name, { attempts: 0, nextAt: Date.now() + wait });
+          setTimeout(() => {
+            void resumeInterruptedDownloads().catch(() => {});
+          }, wait + 50);
+          continue;
+        }
+
+        const delay = autoRetryDelay(attempts);
+        markPending(tag, name, { attempts: attempts + 1, nextAt: Date.now() + delay });
+        logWarn("自动下载 " + tag + "/" + name + " 第 " + (attempts + 1) + " 次尝试（上一次被中断）");
+        void (async () => {
+          const started = await startDownloadJob({ tag, name, source: "auto" });
+          if (!started.ok) return;
+          const result = started.done ? await started.done : null;
+          if (result && result.ok) clearPending(tag, name);
+        })().catch((error) => logWarn("自动下载重试没起来：" + messageOf(error)));
+      }
+    } finally {
+      resuming = false;
+    }
+  }
+
   function autoDownload(version) {
     const selected = pickSelectedAssets(version.assets, currentSettings().autoDownloadSuffixes);
     if (!selected.length) return Promise.resolve({ skipped: "no-selected-asset" });
+
+    // 先把整批记进待办：中途 App 重载，还没排到的那几份也不会丢。
+    for (const asset of selected) markPending(version.tag, asset.name, { attempts: 0, nextAt: 0 });
 
     let chain = Promise.resolve([]);
     const results = [];
@@ -804,6 +941,8 @@ export default defineApp(async (sdk) => {
    * 通知失败（没授权、桌面不可用）不影响入库：能看到的更新内容比一条通知重要。
    */
   async function runPollCheck({ source }) {
+    // 上一轮被中断的自动下载（重载、重启、服务掉线）在这里接着跑，按退避来。
+    void resumeInterruptedDownloads().catch((error) => logWarn("接上中断的自动下载失败：" + messageOf(error)));
     const result = await pollOnce({ store, client, now: nowMs() });
     if (!result.ok) {
       logWarn("oh-releases 检查失败：" + messageOf(result.error));
@@ -1767,6 +1906,11 @@ export default defineApp(async (sdk) => {
   // 这里重画一次，视图还没起来时它什么也不做，页面启动时会再要一次。
   void refreshCardActivity(sdk, store).catch((error) => {
     logWarn("oh-releases 未读状态点没写上：" + messageOf(error));
+  });
+
+  // 上一次运行时没下完的自动下载，开机后接着试（按存下来的退避）。
+  void resumeInterruptedDownloads().catch((error) => {
+    logWarn("接上中断的自动下载失败：" + messageOf(error));
   });
 });
 
