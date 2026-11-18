@@ -221,10 +221,10 @@ async function main() {
     check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
     const preview = forward?.payload?.params?.preview ?? {};
     check("卡片标题写版本", preview.source === "HanaAgent 1.2.3", JSON.stringify(preview));
-    check("预览行是分节目录", Array.isArray(preview.news) && preview.news.includes("新功能 · 2 条"), JSON.stringify(preview.news));
-    check("底部写条数", /^查看 \d+ 条转发消息$/.test(String(preview.summary)), String(preview.summary));
+    check("预览行是摘要", Array.isArray(preview.news) && preview.news.join("").includes("修了三处崩溃"), JSON.stringify(preview.news));
+    check("底部写发布时间", /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}|查看 \d+ 条转发消息)$/.test(String(preview.summary)), String(preview.summary));
     const nodes = forward?.payload?.params?.messages ?? [];
-    check("节点数 = 概览 + 新功能 + 修复 + Assets", nodes.length === 4, "实际 " + nodes.length);
+    const texts = nodes.map((node) => node.data.content[0].data.text);
     check("节点作者是机器人自己", nodes.every((node) => node.data.uin === 1161722058), JSON.stringify(nodes.map((n) => n.data.uin)));
     check(
       "每个节点的名字都是昵称，不用 name 字段做表述",
@@ -232,20 +232,22 @@ async function main() {
       JSON.stringify(nodes.map((n) => n.data.name)),
     );
 
-    const overview = nodes[0]?.data?.content?.[0]?.data?.text ?? "";
-    check("第一条是版本与摘要", overview.startsWith("HanaAgent 1.2.3") && overview.includes("修了三处崩溃，换了新图标。"), overview);
-    check("计数写在第一条", overview.includes("新功能 2 · 修复 1"), overview);
+    check("一句一条，没有多行节点", nodes.every((node) => !node.data.content[0].data.text.includes("\n")), JSON.stringify(texts.filter((t) => t.includes("\n"))));
+    check("不重复版本号", !texts.some((text) => text.startsWith("HanaAgent 1.2.3")), JSON.stringify(texts.slice(0, 2)));
+    check("摘要自己一条", texts.includes("修了三处崩溃，换了新图标。"), JSON.stringify(texts.slice(0, 3)));
+    check("计数自己一条", texts.includes("这次 新功能 2 条、修复 1 条。"), JSON.stringify(texts.slice(0, 3)));
 
-    const featureText = nodes[1]?.data?.content?.[0]?.data?.text ?? "";
-    check("分节标签写在正文第一行", featureText.startsWith("【新功能 · 2 条】"), featureText.split("\n")[0]);
-    check("重要条目带标记", featureText.includes("1. 草稿保留 ［重要］"), featureText);
-    check("条目里有补充细节", featureText.includes("· 只有图片的草稿也能恢复。"), featureText);
+    check("分节标签自己一条", texts.includes("【新功能 · 2 条】"), JSON.stringify(texts));
+    check("条目标题自己一条", texts.includes("草稿保留 ［重要］"), JSON.stringify(texts));
+    check("条目概括自己一条", texts.includes("草稿附件跨重启保留。"), JSON.stringify(texts));
+    check("细节自己一条", texts.includes("只有图片的草稿也能恢复。"), JSON.stringify(texts));
 
-    const assetText = nodes[3]?.data?.content?.[0]?.data?.text ?? "";
-    check("Assets 只列真传上去的两份", assetText.startsWith("【Assets · 2 个文件】"), assetText.split("\n")[0]);
-    check("Assets 带文件名与大小", assetText.includes("1. HanaAgent-Setup-1.2.3.exe（598 MB）"), assetText);
-    check("Assets 带 sha256", assetText.includes("sha256 " + "a".repeat(64)), assetText);
-    check("没传的 latest.yml 不出现", !assetText.includes("latest.yml"), assetText);
+    check("Assets 只列真传上去的两份", texts.includes("【Assets · 2 个文件】"), JSON.stringify(texts));
+    check("Assets 带文件名与大小", texts.includes("HanaAgent-Setup-1.2.3.exe（598 MB）"), JSON.stringify(texts));
+    check("Assets 带 sha256", texts.includes("sha256 " + "a".repeat(64)), JSON.stringify(texts));
+    check("没传的 latest.yml 不出现", !texts.some((text) => text.includes("latest.yml")), JSON.stringify(texts));
+    check("分节顺序不变", texts.indexOf("【新功能 · 2 条】") < texts.indexOf("【修复 · 1 条】") && texts.indexOf("【修复 · 1 条】") < texts.indexOf("【Assets · 2 个文件】"), JSON.stringify(texts));
+    check("每节第一条紧跟标签", texts[texts.indexOf("【新功能 · 2 条】") + 1] === "草稿保留 ［重要］", JSON.stringify(texts));
 
     const lastUploadJob = sdk.calls.map((call) => call.payload.action).lastIndexOf("hana_get_upload_job");
     const forwardAt = sdk.calls.findIndex((call) => call.payload.action === "send_group_forward_msg");
@@ -365,8 +367,8 @@ async function main() {
     check("上传仍然成功", out.uploaded.length === 1, JSON.stringify(out));
     check("退成普通消息", out.announced?.kind === "text", JSON.stringify(out.announced));
     const messages = sentMessages(sdk);
-    check("正文逐条发全了", messages.length === 4, "实际 " + messages.length);
-    check("退路里也有 Assets", messages[3].startsWith("【Assets · 1 个文件】"), messages[3].split("\n")[0]);
+    check("正文逐条发全了", messages.length >= 8, "实际 " + messages.length);
+    check("退路里也有 Assets", messages.some((text) => text.startsWith("【Assets · 1 个文件】")), JSON.stringify(messages.slice(-3)));
   });
 
   await scenario("9. 指定的群文件夹：先换成 id 再传", async ({ store }) => {
@@ -424,7 +426,7 @@ async function main() {
     await pusher.pushVersion(VERSION, { source: "auto" });
     const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
     const first = forward?.payload?.params?.messages?.[0]?.data?.content?.[0]?.data?.text ?? "";
-    check("开头是版本号", first.startsWith("HanaAgent 1.2.3"), first.split("\n")[0]);
+    check("开头是发布时间", first.startsWith("发布于 "), first.split("\n")[0]);
     const expected = Math.floor(Date.parse("2026-11-07T08:44:00.000Z") / 1000);
     const nodes = forward?.payload?.params?.messages ?? [];
     check(
@@ -434,7 +436,9 @@ async function main() {
     );
     check("带发布日期", /发布于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(first), first);
     check("带上一版", first.includes("上一版 v1.2.2"), first);
-    check("带各类计数", first.includes("新功能 2 · 修复 1"), first);
+    check("带各类计数", nodes.some((node) => node.data.content[0].data.text === "这次 新功能 2 条、修复 1 条。"), JSON.stringify(nodes.map((n) => n.data.content[0].data.text)));
+    const preview = forward?.payload?.params?.preview ?? {};
+    check("卡片底部是发布时间", /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(String(preview.summary)), String(preview.summary));
   });
 
   await scenario("12. 中断的上传扫成失败，才有人能重试", async ({ store }) => {

@@ -107,45 +107,38 @@ function unixSeconds(iso) {
 }
 
 /**
- * 把一节内容装进一个或多个节点：超过字数上限就开新节点，标题带“（续）”。
- *
- * 宁可多一条节点，也不把一条内容切在半句话上。
+ * 摘要拆成卡片上的预览行：按句号切开，每行不超过 48 字，最多三行。
+ * 卡片上只能看到两三行，整段塞进去会在句子中间被截掉。
  */
-function nodesFor({ name, uin, time, header, lines }) {
-  const out = [];
-  let buffer = [];
-  const stamp = time ? { time } : {};
-  const continued = () => (header.includes("】") ? header.replace("】", "（续）】") : header + "（续）");
-  let head = header;
-  let used = head.length + 1;
-  const flush = () => {
-    if (!buffer.length) return;
-    out.push({ name, uin, ...stamp, text: head + "\n" + buffer.join("\n") });
-    buffer = [];
-    head = continued();
-    used = head.length + 1;
-  };
-  for (const line of lines) {
-    const size = String(line).length + 1;
-    if (used + size > NODE_TEXT_MAX) flush();
-    buffer.push(line);
-    used += size;
+function previewLines(text, max = 3) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const parts = clean.split(/(?<=[。；;！!？?])/).map((part) => part.trim()).filter(Boolean);
+  const lines = [];
+  let buffer = "";
+  for (const part of parts) {
+    if (buffer && (buffer + part).length > 48) {
+      lines.push(buffer);
+      buffer = "";
+      if (lines.length >= max) break;
+    }
+    buffer += part;
   }
-  flush();
-  return out;
+  if (buffer && lines.length < max) lines.push(buffer);
+  return lines.slice(0, max);
 }
 
 /**
  * 把一个版本摊成合并转发的节点，也就是卡片页的纯文字版。
  *
- * 一条节点一节，顺序与 Release 页一致：
- *   1. 版本标题、发布信息、摘要、各类条数
- *   2. 新功能 / 修复 / 改进 / 迁移，各一条（有才发）
- *   3. 最后一节 Assets：**实际上传成功的那几份**，文件名 + 大小 + sha256
+ * 一句一条，像有人在群里一句一句讲：
+ *   1. 发布信息、摘要、各类条数
+ *   2. 新功能 / 修复 / 改进 / 迁移，每条变更的标题、概括、细节各占一条
+ *   3. 最后一节 Assets：**实际上传成功的那几份**，文件名 + 大小 一条，sha256 一条
  *
  * 作者就是机器人自己：每个节点的 name 都写它的昵称，不拿这个字段做表述。手机端会拿
  * uin 去解析真实昵称，桌面端读 name——两边显示的本来就是同一个名字。本节是什么，
- * 靠正文第一行的分节标签。
+ * 靠单独一条分节标签。
  *
  * 每个节点的时间都写成这一版的发布时间，而不是转发的发送时间：这张卡讲的是那一版
  * 什么时候发的，不是我们什么时候补发的。
@@ -169,78 +162,56 @@ export function buildReleaseNodes({
   // 节点的发送时间统一用这一版的发布时间。缺时间就不填，协议端会用自己的当前时间。
   const stamp = unixSeconds(publishedAt);
   const at = stamp ? { time: stamp } : {};
+  const push = (text) => {
+    const line = String(text ?? "").trim();
+    if (line) nodes.push({ name, uin, ...at, text: clampText(line, NODE_TEXT_MAX) });
+  };
 
-  // ---- 第一节：标题与摘要
-  const meta = [];
+  // ---- 开头：发布信息、摘要、各类条数，各一句
+  // 不再写「HanaAgent <版本>」：卡片标题就是它，点开后那一层顶上也是同一个标题。
   const published = formatPublished(publishedAt);
+  const meta = [];
   if (published) meta.push("发布于 " + published);
   if (previousTag) meta.push("上一版 " + previousTag);
+  if (meta.length) push(meta.join("，"));
 
-  const overview = [];
-  if (label) overview.push("HanaAgent " + label);
-  if (meta.length) overview.push(meta.join(" ｜ "));
   const brief = pickZh(summary);
-  if (brief) overview.push("", brief);
+  if (brief) push(brief);
+
   const counts = [];
   for (const kind of KIND_ORDER) {
     const n = list.filter((item) => item && item.kind === kind).length;
-    if (n > 0) counts.push((KIND_LABEL[kind] ?? kind) + " " + n);
+    if (n > 0) counts.push((KIND_LABEL[kind] ?? kind) + " " + n + " 条");
   }
-  if (counts.length) overview.push("", counts.join(" · "));
-  if (overview.length) {
-    nodes.push({
-      name,
-      uin,
-      ...at,
-      text: clampText(overview.join("\n"), NODE_TEXT_MAX),
-    });
-  }
+  if (counts.length) push("这次 " + counts.join("、") + "。");
 
-  // ---- 变更：一种类型一节
+  // ---- 变更：一句一条，像在群里一句一句讲
   for (const kind of KIND_ORDER) {
     const group = list.filter((item) => item && item.kind === kind);
     if (!group.length) continue;
-    const lines = [];
-    group.forEach((item, index) => {
+    push("【" + (KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条】");
+    for (const item of group) {
       const title = pickZh(item.title);
-      const itemBrief = pickZh(item.summary);
       const marker = item.importance === "high" ? " ［重要］" : "";
-      lines.push(index + 1 + ". " + (title || "（无标题）") + marker);
-      if (itemBrief) lines.push(itemBrief);
+      if (title) push(title + marker);
+      const itemBrief = pickZh(item.summary);
+      if (itemBrief) push(itemBrief);
       for (const detail of Array.isArray(item.details) ? item.details : []) {
         const line = pickZh(detail);
-        if (line) lines.push("· " + line);
+        if (line) push(line);
       }
-    });
-    nodes.push(
-      ...nodesFor({
-        name,
-        uin,
-        ...at,
-        header: "【" + (KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条】",
-        lines,
-      }),
-    );
+    }
   }
 
-  // ---- 最后一节：Assets。只列真实传上去的那几份，每条给名字、大小、sha256
+  // ---- 最后一节：Assets。只列真实传上去的那几份，每份一个节点给名字、大小、sha256
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
   if (uploaded.length) {
-    const lines = [];
-    uploaded.forEach((file, index) => {
+    push("【Assets · " + uploaded.length + " 个文件】");
+    for (const file of uploaded) {
       const size = formatSize(file.size);
-      lines.push(index + 1 + ". " + file.name + (size ? "（" + size + "）" : ""));
-      if (file.sha256) lines.push("sha256 " + file.sha256);
-    });
-    nodes.push(
-      ...nodesFor({
-        name,
-        uin,
-        ...at,
-        header: "【Assets · " + uploaded.length + " 个文件】",
-        lines,
-      }),
-    );
+      push(file.name + (size ? "（" + size + "）" : ""));
+      if (file.sha256) push("sha256 " + file.sha256);
+    }
   }
 
   return nodes;
@@ -578,19 +549,21 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     });
     if (!nodes.length) return null;
 
-    // 卡片外观：标题行写版本，预览行写分节目录，底部写条数。
-    // 默认的「群聊的聊天记录」在这种发版场景里什么也没说。
+    // 卡片外观：标题写版本，中间是摘要（按句切成两三行），底部是发布时间。
+    // 默认的「群聊的聊天记录」与「查看 N 条转发消息」在这种发版场景里什么也没说。
     const label = typeof version.version === "string" ? version.version : version.tag;
-    const news = [];
+    const brief = version.summary?.zh ?? digest.summary?.zh ?? "";
+    const sectionLines = [];
     for (const kind of KIND_ORDER) {
       const n = items.filter((item) => item && item.kind === kind).length;
-      if (n > 0) news.push((KIND_LABEL[kind] ?? kind) + " · " + n + " 条");
+      if (n > 0) sectionLines.push((KIND_LABEL[kind] ?? kind) + " · " + n + " 条");
     }
-    if (uploaded.length) news.push("Assets · " + uploaded.length + " 个文件");
+    if (uploaded.length) sectionLines.push("Assets · " + uploaded.length + " 个文件");
+    const summaryLines = previewLines(brief);
     const preview = {
       source: "HanaAgent " + label,
-      news: news.slice(0, 6),
-      summary: "查看 " + nodes.length + " 条转发消息",
+      news: summaryLines.length ? summaryLines : sectionLines.slice(0, 6),
+      summary: formatPublished(digest.generatedAt) ?? "查看 " + nodes.length + " 条转发消息",
     };
 
     if (self.uin > 0) {
