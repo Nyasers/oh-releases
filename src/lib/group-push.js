@@ -597,6 +597,15 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
    * 串行：协议端的上传通道是独占的，并发只会互相拖慢，而且这些文件本来就是
    * 同一个版本的配套件，没有并行必要。
    */
+  /** 这一版的这几份是不是都已经在群里了。问不到就返回 null（当作不知道）。 */
+  async function groupHasAll(group, names) {
+    const list = Array.isArray(names) ? names.filter(Boolean) : [];
+    if (!list.length) return null;
+    const remote = await remoteNames(group, { fresh: true });
+    if (!remote) return null;
+    return list.every((name) => remote.has(name));
+  }
+
   async function pushVersion(version, { source = "auto", force = false } = {}) {
     const { group, enabled } = describeGroup();
     if (!enabled) return { ok: false, code: "GROUP_DISABLED", tag: version?.tag ?? null };
@@ -644,15 +653,27 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     const uploaded = results.filter((item) => item.ok && !item.skipped);
     const failed = results.filter((item) => !item.ok);
 
-    // 4. 通知群：只在这次真的传上去东西、且这一版在这个群还没发过卡时发。
-    //    去重靠一条小记录，不靠猜——同一版在同一个群里出现两张卡比少发一张更扰人；
-    //    换群是另一回事，所以钥匙里带群号。文件本身是否已在群里，那边另有群文件校验。
+    // 4. 通知群：要等整版都进了群才发卡。判据是群文件本身，不是“这一轮传了几份”：
+    //    前几轮传的也算数，这一轮只在补最后一份时也会发。传一半不发，免得群里
+    //    先看到一张不完整的清单，过半小时再看到另一张。
+    const names = assets.map((asset) => asset.name);
+    const complete = await groupHasAll(group, names);
     const announcedKey = "group_announced:" + group.id + ":" + version.tag;
     let announced = null;
-    if (group.announce !== false && uploaded.length > 0 && store.getState(announcedKey, null) !== "1") {
-      announced = await announce({ version, group, files: uploaded.map((item) => item.name) });
+    const ready = complete === true || (complete === null && uploaded.length > 0);
+    if (ready && store.getState(announcedKey, null) === "1") {
+      // 这一版在这个群已经发过卡，补传不再重发。
+      announced = null;
+    } else if (group.announce !== false && ready) {
+      announced = await announce({
+        version,
+        group,
+        files: complete === true ? names : uploaded.map((item) => item.name),
+      });
       if (announced && announced.ok) store.setState(announcedKey, "1");
       if (announced && announced.ok === false) warn("发版通知没发出去：" + (announced.message ?? ""));
+    } else if (complete === false) {
+      warn("这一版还没全部进群，先不发卡");
     }
 
     return {

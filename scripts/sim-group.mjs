@@ -585,6 +585,42 @@ async function main() {
     check("也没发卡", !partialSdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
   });
 
+  await scenario("13c. 最后一份补齐时才发卡，补传不重传", async ({ store }) => {
+    const EXE = "HanaAgent-Setup-1.2.3.exe";
+    const ZIP = "HanaAgent-1.2.3-macOS-arm64.zip";
+    // 上一轮只把 exe 传上去了：库里记 done，群里也真的有它。
+    const sdk = makeSdk({ filesByFolder: { "": [EXE] } });
+    store.saveGroupUpload({ tag: "v1.2.3", name: EXE, groupId: "995019322", state: "done", fileId: "FILE-old" });
+
+    const out = await createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    }).pushVersion(VERSION, { source: "retry" });
+
+    check("只补了缺的那一份", out.uploaded.length === 1 && out.uploaded[0] === ZIP, JSON.stringify(out.uploaded));
+    check("已传的那份没重传", out.results.some((item) => item.skipped === "already-uploaded"), JSON.stringify(out.results));
+    const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
+    check("补齐时才发卡", Boolean(forward), "没有 send_group_forward_msg");
+    const texts = (forward?.payload?.params?.messages ?? []).map((node) => node.data.content[0].data.text);
+    check("卡里列全两份", texts.some((text) => text.startsWith(EXE)) && texts.some((text) => text.startsWith(ZIP)), JSON.stringify(texts.slice(-4)));
+
+    // 再跑一遍：什么都不缺，也不再发卡。
+    const before = sdk.calls.length;
+    await createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    }).pushVersion(VERSION, { source: "retry" });
+    check(
+      "没东西可传就不再发卡",
+      !sdk.calls.slice(before).some((call) => call.payload.action === "send_group_forward_msg"),
+      JSON.stringify(sdk.calls.slice(before).map((call) => call.payload.action)),
+    );
+  });
+
   await scenario("14. 关掉发送更新内容：只传文件", async ({ store }) => {
     const sdk = makeSdk();
     const pusher = createGroupPusher({
