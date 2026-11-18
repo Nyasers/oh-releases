@@ -572,6 +572,11 @@ export default defineApp(async (sdk) => {
     store,
     getSettings: currentSettings,
     ensureLocalFile,
+    // 传哪些文件看实际下载了什么：下载完成的才算，不能靠后缀猜。
+    isDownloaded: ({ tag, name }) =>
+      jobs.listDownloads().some(
+        (row) => row.key === downloadKey(tag, name) && row.state === "completed" && Boolean(row.path),
+      ),
     onEvent: (type, payload) => emitEvent(type, payload),
     log: logWarn,
   });

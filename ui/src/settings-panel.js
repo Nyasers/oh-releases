@@ -506,7 +506,7 @@ function AssetSuffixRow({ title, hintIdle, hintActive, emptyHint, choices, selec
  * 群号存字符串：QQ 号在 JS 数字精度内也会在某些库/序列化里被改写成科学计数法，
  * 存字符串就不会有“看着是群号、发出去是 9.95e8”这种事。
  */
-function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing, onOpenHanaOneBot }) {
+function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHanaOneBot }) {
   const groups = Array.isArray(service?.groups) ? service.groups : [];
   const folders = Array.isArray(service?.folders) ? service.folders : [];
   const reachable = service?.service?.reachable === true;
@@ -661,14 +661,10 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
           : null,
       ),
     }),
-    h(AssetSuffixRow, {
-      title: "传到群的安装包",
-      hintIdle: "不会自动传任何文件。",
-      hintActive: "每发现一个新版本，这类文件下好之后就传到群里。",
-      emptyHint: "先去上面「自动下载安装包」里勾几项：能传的就是那份清单。",
-      choices,
-      selected: group.suffixes,
-      onChange: (next) => onPatch({ suffixes: next }),
+    h(SettingsRow, {
+      label: "传哪些文件",
+      hint: "自动下载里已经下到本地的那些，边下边传；没下下来的不传，也不会为了传群再去拉一遍。",
+      control: h("span", { className: "or-set-muted" }, "由自动下载决定"),
     }),
     h(SettingsRow, {
       label: "发送更新内容",
@@ -688,7 +684,7 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
           variant: "secondary",
           size: "sm",
           loading: pushing,
-          disabled: !online || !group.id || !(group.suffixes ?? []).length,
+          disabled: !online || !group.id,
           onClick: pushLatest,
         },
         "把最新一版发到群",
@@ -1049,9 +1045,6 @@ export function SettingsPanel({ onSaved }) {
             onChange: (next) => {
               setAutoDownloadSuffixes(next);
               saveNow({ autoDownloadSuffixes: next });
-              // 上面取消的自动下载，发到群那边也一并取消：没下载的文件传不上去。
-              const kept = (group.suffixes ?? []).filter((suffix) => next.includes(suffix));
-              if (kept.length !== (group.suffixes ?? []).length) patchGroup({ suffixes: kept });
             },
           }),
         ),
@@ -1123,13 +1116,6 @@ export function SettingsPanel({ onSaved }) {
         h(GroupSection, {
           group,
           service: groupService,
-          // 传群能选的就是自动下载那份清单：没下到本地的文件传不上去。
-          choices: {
-            tag: assetChoices?.tag ?? null,
-            items: (Array.isArray(assetChoices?.items) ? assetChoices.items : []).filter((item) =>
-              autoDownloadSuffixes.includes(item.suffix),
-            ),
-          },
           onPatch: patchGroup,
           onRefresh: refreshGroups,
           refreshing: groupRefreshing,

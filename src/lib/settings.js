@@ -359,13 +359,8 @@ export function readSettings(store, dataDir) {
 /** 发到群这项功能到底开没开：既要有群号，也要勾了至少一种安装包。 */
 export function groupUploadEnabled(settings) {
   const group = settings && typeof settings === "object" ? settings.group : null;
-  return Boolean(
-    group &&
-      typeof group.id === "string" &&
-      /^\d{5,12}$/.test(group.id) &&
-      Array.isArray(group.suffixes) &&
-      group.suffixes.length > 0,
-  );
+  // 传哪些文件由自动下载决定，所以这里只看“有没有选群”。
+  return Boolean(group && typeof group.id === "string" && /^\d{5,12}$/.test(group.id));
 }
 
 /** 写回一份已经校验过的设置。 */

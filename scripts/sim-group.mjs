@@ -546,6 +546,31 @@ async function main() {
     check("换群会再发一张卡", third.calls.some((call) => call.payload.action === "send_group_forward_msg"));
   });
 
+  await scenario("13b. 传哪些文件看实际下载，不看后缀", async ({ store }) => {
+    const sdk = makeSdk();
+    const downloaded = new Set(["HanaAgent-Setup-1.2.3.exe"]);
+    const out = await createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      isDownloaded: ({ name }) => downloaded.has(name),
+    }).pushVersion(VERSION, { source: "auto" });
+    check("只传下载完成的那一份", out.uploaded.length === 1 && out.uploaded[0].endsWith(".exe"), JSON.stringify(out.uploaded));
+
+    // 一份都没下到本地：什么都不传，也不发卡。
+    const quietSdk = makeSdk();
+    const quiet = await createGroupPusher({
+      sdk: quietSdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      isDownloaded: () => false,
+    }).pushVersion(VERSION, { source: "manual", force: true });
+    check("没下载就不传", quiet.skipped === "nothing-downloaded", JSON.stringify(quiet));
+    check("没传也就不发卡", !quietSdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+  });
+
   await scenario("14. 关掉发送更新内容：只传文件", async ({ store }) => {
     const sdk = makeSdk();
     const pusher = createGroupPusher({

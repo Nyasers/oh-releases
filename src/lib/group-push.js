@@ -246,7 +246,7 @@ export function sweepStaleUploads(store, { now = Date.now(), maxAgeMs = STALE_UP
  * @param {Function} [deps.onEvent] (type, payload) => void  推给页面的进度事件
  * @param {Function} [deps.log]     (message) => void
  */
-export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, onEvent, log }) {
+export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, isDownloaded, onEvent, log }) {
   const emit = typeof onEvent === "function" ? onEvent : () => {};
   const warn = typeof log === "function" ? log : () => {};
 
@@ -603,9 +603,21 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     if (!version || typeof version.tag !== "string" || !version.tag) {
       return { ok: false, code: "TAG_REQUIRED", message: "缺少版本" };
     }
-    const assets = pickAssetsBySuffix(version.assets, group.suffixes);
-    if (!assets.length) {
-      return { ok: true, tag: version.tag, skipped: "no-matching-asset", results: [] };
+    const all = (Array.isArray(version.assets) ? version.assets : []).filter(
+      (asset) => asset && typeof asset.name === "string" && asset.name,
+    );
+    // 传哪些文件，看实际下载了什么。没下到本地的文件不该出现在群里，也不该为它
+    // 再去拉一遍网。没注入这个能力时（离线测试）退回按后缀择。
+    let assets;
+    if (typeof isDownloaded === "function") {
+      assets = [];
+      for (const asset of all) {
+        if (await isDownloaded({ tag: version.tag, name: asset.name })) assets.push(asset);
+      }
+      if (!assets.length) return { ok: true, tag: version.tag, skipped: "nothing-downloaded", results: [] };
+    } else {
+      assets = pickAssetsBySuffix(all, group.suffixes);
+      if (!assets.length) return { ok: true, tag: version.tag, skipped: "no-matching-asset", results: [] };
     }
 
     const results = [];
