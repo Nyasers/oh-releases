@@ -617,9 +617,11 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
       onChange: (next) => onPatch({ suffixes: next }),
     }),
     h(SettingsRow, {
-      label: "群里那句话",
+      label: "转发里的开场文字",
       layout: "stacked",
-      hint: "文件传完后在群里发的一段话。占位符：{version} {tag} {files} {summary}；留空就只传文件、不发文字。",
+      hint:
+        "文件传完后发一条合并转发：这一条是它的第一张，后面每种变更类型各一节。" +
+        "占位符：{version} {tag} {files} {summary}；留空就只发变更内容，没有可发的就不发。",
       control: h(TextArea, {
         value: group.message,
         onChange: (event) => onPatch({ message: event.target.value }, { debounce: true }),

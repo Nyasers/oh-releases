@@ -16,7 +16,7 @@
  */
 import { describeAsset } from "./upstream.js";
 import { groupUploadEnabled } from "./settings.js";
-import { renderMessage, sendGroupText, startUpload, uploadJob } from "./group.js";
+import { probeService, renderMessage, sendGroupForward, sendGroupText, startUpload, uploadJob } from "./group.js";
 
 /** 进度轮询间隔：协议端的进度按已发送字节回报，2 秒够用又不吵。 */
 const POLL_INTERVAL_MS = 2000;
@@ -41,6 +41,71 @@ export function pickAssetsBySuffix(assets, suffixes) {
 
 /** 终态：这些状态不会再变，继续轮询没有意义。 */
 const TERMINAL = new Set(["done", "failed", "canceled", "unknown"]);
+
+/** 变更类型的显示顺序与名字。与 digest 里的 kind 一一对应。 */
+const KIND_ORDER = ["feature", "fix", "improvement", "migration"];
+const KIND_LABEL = { feature: "新功能", fix: "修复", improvement: "改进", migration: "迁移" };
+
+/** 单个转发节点最多多少字。QQ 单条消息装得下更多，但一节太长就没人读了。 */
+const NODE_TEXT_MAX = 1600;
+
+/** digest 里的文案是 { zh, en }；中文优先，认不出就用空串。 */
+function pickZh(value) {
+  if (typeof value === "string") return value.trim();
+  if (value && typeof value === "object" && typeof value.zh === "string") return value.zh.trim();
+  return "";
+}
+
+/** 超长就截断，不把多字节字符切一半。 */
+function clampText(text, max) {
+  const value = String(text ?? "");
+  if (value.length <= max) return value;
+  return value.slice(0, max - 1) + "…";
+}
+
+/**
+ * 把一个版本的更新内容摊成合并转发的节点。
+ *
+ * 节点的划分按“一节一个话题”：第一条是概览（版本、摘要、传上去的文件），
+ * 之后每种变更类型一节。每节内容都是纯文本行，不搞嵌套格式——合并转发在
+ * 手机上是逐条展开的，一条里塞满结构反而难读。
+ *
+ * 没有 items（早期版本没抽出来）时就只给概览那一节，不编内容。
+ */
+export function buildForwardNodes({ tag, version, summary, items, intro, senderName, senderUin }) {
+  const uin = Number(senderUin) || 0;
+  const name = String(senderName ?? "HanaAgent").slice(0, 40);
+  const nodes = [];
+
+  const overview = [String(intro ?? "").trim(), pickZh(summary)].filter(Boolean).join("\n\n");
+  if (overview) {
+    nodes.push({ name: version ? name + " " + version : name, uin, text: clampText(overview, NODE_TEXT_MAX) });
+  }
+
+  const list = Array.isArray(items) ? items : [];
+  for (const kind of KIND_ORDER) {
+    const group = list.filter((item) => item && item.kind === kind);
+    if (!group.length) continue;
+    const lines = [];
+    group.forEach((item, index) => {
+      const title = pickZh(item.title);
+      const brief = pickZh(item.summary);
+      lines.push(index + 1 + ". " + (title || "（无标题）"));
+      if (brief) lines.push(brief);
+      for (const detail of Array.isArray(item.details) ? item.details : []) {
+        const line = pickZh(detail);
+        if (line) lines.push("· " + line);
+      }
+    });
+    nodes.push({
+      name: (KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条",
+      uin,
+      text: clampText(lines.join("\n"), NODE_TEXT_MAX),
+    });
+  }
+
+  return nodes;
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -255,6 +320,65 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     }
   }
 
+  /** 机器人自己的 uin：合并转发的每个节点都要一个发送者，只能填它。 */
+  let selfUinCache = 0;
+  async function resolveSelfUin() {
+    if (selfUinCache > 0) return selfUinCache;
+    const probe = await probeService(sdk);
+    selfUinCache = Number(probe.uin) || 0;
+    return selfUinCache;
+  }
+
+  /**
+   * 在群里讲一句“新版来了”。
+   *
+   * 主路是合并转发：节点名自带分节（版本概览 / 新功能 / 修复 …），在手机上是
+   * 可展开的一叠，比一大段文字好读，也不会把群聊刷成半屏。
+   *
+   * 拿不到自己的 uin（服务刚重启、还没登绿）或者转发被拒时退回一句话，
+   * 至少让群里知道这版传上去了。
+   */
+  async function announce({ version, group, files }) {
+    const intro =
+      group.message && String(group.message).trim()
+        ? renderMessage(group.message, {
+            version: typeof version.version === "string" ? version.version : null,
+            tag: version.tag,
+            files: files.map((name) => "· " + name).join("\n"),
+            summary: version.summary?.zh ?? "",
+          })
+        : "";
+
+    const detail = store.getVersion(version.tag);
+    const items = Array.isArray(version.items)
+      ? version.items
+      : Array.isArray(detail?.digest?.items)
+        ? detail.digest.items
+        : [];
+    const uin = await resolveSelfUin();
+    const nodes = buildForwardNodes({
+      tag: version.tag,
+      version: typeof version.version === "string" ? version.version : null,
+      summary: version.summary?.zh ?? detail?.digest?.summary?.zh ?? "",
+      items,
+      intro,
+      senderName: "HanaAgent 更新日志",
+      senderUin: uin,
+    });
+
+    if (uin > 0 && nodes.length > 0) {
+      const sent = await sendGroupForward(sdk, group.id, nodes);
+      if (sent.ok) return { ok: true, kind: "forward", resId: sent.resId ?? null, nodes: nodes.length };
+      warn("合并转发没发出去，退回一句话：" + (sent.message ?? sent.code ?? "未知错误"));
+    }
+
+    if (!intro) return null;
+    const sent = await sendGroupText(sdk, group.id, intro);
+    return sent.ok
+      ? { ok: true, kind: "text", messageId: sent.messageId ?? null }
+      : { ok: false, code: sent.code ?? "SEND_FAILED", message: sent.message ?? "群里那句话没发出去" };
+  }
+
   /**
    * 传一个版本里勾选的全部安装包，然后发一句话。
    *
@@ -282,18 +406,9 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
 
     // 4. 通知群：只在这次真的传上去东西时发。
     let announced = null;
-    if (uploaded.length > 0 && group.message && String(group.message).trim()) {
-      const text = renderMessage(group.message, {
-        version: typeof version.version === "string" ? version.version : null,
-        tag: version.tag,
-        files: uploaded.map((item) => "· " + item.name).join("\n"),
-        summary: version.summary?.zh ?? "",
-      });
-      const sent = await sendGroupText(sdk, group.id, text);
-      announced = sent.ok
-        ? { ok: true, messageId: sent.messageId ?? null }
-        : { ok: false, code: sent.code ?? "SEND_FAILED", message: sent.message ?? "群里那句话没发出去" };
-      if (!sent.ok) warn("发版通知没发出去：" + (sent.message ?? ""));
+    if (uploaded.length > 0) {
+      announced = await announce({ version, group, files: uploaded.map((item) => item.name) });
+      if (announced && announced.ok === false) warn("发版通知没发出去：" + (announced.message ?? ""));
     }
 
     return {

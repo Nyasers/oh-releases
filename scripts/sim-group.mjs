@@ -41,7 +41,7 @@ function tempStore() {
  * `plans` 是 jobId → 状态序列。每次 query 取一个，取完之后一直返回最后一个。
  * `startReply` 能覆盖入队结果（用来模拟掉线、拒绝）。
  */
-function makeSdk({ plans = {}, startError = null, pollFailures = 0 } = {}) {
+function makeSdk({ plans = {}, startError = null, pollFailures = 0, selfUin = 1161722058 } = {}) {
   const calls = [];
   const counters = new Map();
   let remainingPollFailures = pollFailures;
@@ -50,6 +50,9 @@ function makeSdk({ plans = {}, startError = null, pollFailures = 0 } = {}) {
     bus: {
       async request(service, payload) {
         calls.push({ service, payload: JSON.parse(JSON.stringify(payload)) });
+        if (payload.method === "status") {
+          return { ok: true, online: true, loginState: "online", uin: selfUin, nickname: "NeNeko" };
+        }
         if (payload.method === "call" && payload.action === "hana_upload_group_file") {
           if (startError) {
             return { status: "failed", retcode: 1503, data: null, error: startError };
@@ -90,6 +93,9 @@ function makeSdk({ plans = {}, startError = null, pollFailures = 0 } = {}) {
         if (payload.method === "call" && payload.action === "send_group_msg") {
           return { status: "ok", retcode: 0, data: { message_id: 778 } };
         }
+        if (payload.method === "call" && payload.action === "send_group_forward_msg") {
+          return { status: "ok", retcode: 0, data: { res_id: "RES-1", message_id: 900 } };
+        }
         return { status: "failed", retcode: 1400, data: null, error: "unexpected action " + payload.action };
       },
     },
@@ -100,6 +106,17 @@ const VERSION = {
   tag: "v1.2.3",
   version: "1.2.3",
   summary: { zh: "修了三处崩溃，换了新图标。" },
+  items: [
+    {
+      id: "release-1",
+      kind: "feature",
+      title: { zh: "草稿保留" },
+      summary: { zh: "草稿附件跨重启保留。" },
+      details: [{ zh: "只有图片的草稿也能恢复。" }],
+    },
+    { id: "release-2", kind: "feature", title: { zh: "图片标注" }, summary: { zh: "发送前可以标注图片。" } },
+    { id: "release-3", kind: "fix", title: { zh: "三处崩溃" }, summary: { zh: "修了三处崩溃。" } },
+  ],
   assets: [
     { name: "HanaAgent-Setup-1.2.3.exe", size: 1000 },
     { name: "HanaAgent-1.2.3.zip", size: 2000 },
@@ -151,11 +168,32 @@ async function main() {
     const rows = store.listGroupUploadsForTag("v1.2.3");
     check("库里两行 done", rows.length === 2 && rows.every((r) => r.state === "done"), JSON.stringify(rows));
     check("file_id 落库", rows.every((r) => typeof r.fileId === "string" && r.fileId.startsWith("FILE-")), JSON.stringify(rows));
-    const send = sdk.calls.find((c) => c.payload.action === "send_group_msg");
-    check("发了一条群消息", Boolean(send), "没有 send_group_msg");
-    const text = send?.payload?.params?.message?.[0]?.data?.text ?? "";
-    check("消息里有版本号与文件名", text.includes("1.2.3") && text.includes("HanaAgent-Setup-1.2.3.exe"), text);
-    check("latest.yml 不在名单里", !text.includes("latest.yml"), text);
+
+    const forward = sdk.calls.find((c) => c.payload.action === "send_group_forward_msg");
+    check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
+    check("没有退成普通文字", !sdk.calls.some((c) => c.payload.action === "send_group_msg"));
+    const nodes = forward?.payload?.params?.messages ?? [];
+    check("节点数 = 概览 + 新功能 + 修复", nodes.length === 3, "实际 " + nodes.length);
+    check(
+      "节点作者带着机器人 uin",
+      nodes.every((node) => node.data.uin === 1161722058),
+      JSON.stringify(nodes.map((n) => n.data.uin)),
+    );
+    check(
+      "分节名字写了条数",
+      nodes.some((n) => n.data.name === "新功能 · 2 条") && nodes.some((n) => n.data.name === "修复 · 1 条"),
+      JSON.stringify(nodes.map((n) => n.data.name)),
+    );
+    const overview = nodes[0]?.data?.content?.[0]?.data?.text ?? "";
+    check("概览里有版本号与文件名", overview.includes("1.2.3") && overview.includes("HanaAgent-Setup-1.2.3.exe"), overview);
+    const featureText = nodes[1]?.data?.content?.[0]?.data?.text ?? "";
+    check("新功能节点里有条目与细节", featureText.includes("1. 草稿保留") && featureText.includes("只有图片的草稿也能恢复"), featureText);
+    check("latest.yml 不在名单里", !overview.includes("latest.yml"), overview);
+
+    // 顺序：转发必须排在最后一个上传任务查完之后。
+    const lastJob = sdk.calls.map((c) => c.payload.action).lastIndexOf("hana_get_upload_job");
+    const forwardAt = sdk.calls.findIndex((c) => c.payload.action === "send_group_forward_msg");
+    check("转发在上传全部结束之后", forwardAt > lastJob, forwardAt + " vs " + lastJob);
     check("推了进度事件", events.some((e) => e.payload.state === "uploading") && events.some((e) => e.payload.state === "done"));
   });
 
@@ -173,7 +211,13 @@ async function main() {
     const pusher = createGroupPusher({ ...deps, sdk });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("没有新上传", out.uploaded.length === 0, JSON.stringify(out.uploaded));
-    check("没有发消息", !sdk.calls.some((c) => c.payload.action === "send_group_msg"), JSON.stringify(sdk.calls.map((c) => c.payload.action)));
+    check(
+      "没有发消息",
+      !sdk.calls.some(
+        (c) => c.payload.action === "send_group_msg" || c.payload.action === "send_group_forward_msg",
+      ),
+      JSON.stringify(sdk.calls.map((c) => c.payload.action)),
+    );
     check("没有重新入队", !sdk.calls.some((c) => c.payload.action === "hana_upload_group_file"));
   });
 
@@ -190,7 +234,12 @@ async function main() {
     const rows = store.listGroupUploadsForTag("v1.2.3");
     check("两行都记失败", rows.length === 2 && rows.every((r) => r.state === "failed"), JSON.stringify(rows));
     check("失败原因写明未连接", rows.every((r) => /not connected|未连接|失败/.test(String(r.error))), JSON.stringify(rows.map((r) => r.error)));
-    check("没有发消息", !sdk.calls.some((c) => c.payload.action === "send_group_msg"));
+    check(
+      "没有发消息",
+      !sdk.calls.some(
+        (c) => c.payload.action === "send_group_msg" || c.payload.action === "send_group_forward_msg",
+      ),
+    );
   });
 
   await scenario("4. 轮询抖动：两次查询失败后照旧成功", async ({ store }) => {
@@ -262,6 +311,22 @@ async function main() {
     check("没有入队", !sdk.calls.some((c) => c.payload.action === "hana_upload_group_file"));
     const row = store.getGroupUpload("v1.2.3", "HanaAgent-Setup-1.2.3.exe");
     check("记成 failed 且带原因", row?.state === "failed" && row?.error === "下载失败", JSON.stringify(row));
+  });
+
+  await scenario("8. 拿不到自己的 uin：退回一句话", async ({ store }) => {
+    const sdk = makeSdk({ selfUin: null });
+    const pusher = createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe"], message: "HanaAgent {version} 已传：\n{files}" }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    });
+    const out = await pusher.pushVersion(VERSION, { source: "auto" });
+    check("上传没受影响", out.uploaded.length === 1, JSON.stringify(out));
+    check("没发转发", !sdk.calls.some((c) => c.payload.action === "send_group_forward_msg"));
+    const text = sdk.calls.find((c) => c.payload.action === "send_group_msg");
+    check("退成一句话", Boolean(text), "没有 send_group_msg");
+    check("那句话说清了版本与文件", String(text?.payload?.params?.message?.[0]?.data?.text ?? "").includes("1.2.3"), JSON.stringify(text?.payload?.params));
   });
 
   console.log("");

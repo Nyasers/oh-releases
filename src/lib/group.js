@@ -25,6 +25,7 @@ export const ACTIONS = {
   uploadCancel: "hana_cancel_upload",
   groupList: "get_group_list",
   sendMessage: "send_group_msg",
+  sendForward: "send_group_forward_msg",
 };
 
 /**
@@ -197,6 +198,33 @@ export async function sendGroupText(sdk, groupId, text) {
   );
   if (!result.ok) return result;
   return { ok: true, messageId: Number(result.data?.message_id) || null };
+}
+
+/**
+ * 在群里发一条合并转发。
+ *
+ * `nodes` 是 `{ name, uin, text }`：节点名只能自己给（转发不靠真实用户发言，
+ * 每节的作者就是发这条的机器人），所以调用方必须提供一个正的 uin——协议端
+ * 会拿它当成节点发送者，也给不出时就只能退成普通文字。
+ */
+export async function sendGroupForward(sdk, groupId, nodes) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  if (list.length === 0) return { ok: true, skipped: true };
+  const messages = list.map((node) => ({
+    type: "node",
+    data: {
+      name: String(node.name ?? "").slice(0, 40) || "HanaAgent",
+      uin: Number(node.uin),
+      content: [{ type: "text", data: { text: String(node.text ?? "") } }],
+    },
+  }));
+  const result = await callAction(sdk, ACTIONS.sendForward, { group_id: Number(groupId), messages }, 30000);
+  if (!result.ok) return result;
+  return {
+    ok: true,
+    resId: typeof result.data?.res_id === "string" ? result.data.res_id : null,
+    messageId: Number(result.data?.message_id) || null,
+  };
 }
 
 /**
