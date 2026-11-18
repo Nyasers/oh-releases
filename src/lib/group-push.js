@@ -70,23 +70,33 @@ function clampText(text, max) {
  * 之后每种变更类型一节。每节内容都是纯文本行，不搞嵌套格式——合并转发在
  * 手机上是逐条展开的，一条里塞满结构反而难读。
  *
+ * 分节名写在**正文第一行**，不只写节点名：节点里同时带 uin 和 name，而手机
+ * 客户端认号不认名，会把作者显示成那个号真正的昵称。所以本节是什么，必须让
+ * 正文自己说清楚。节点名还是给上，桌面端里它可能还管用。
+ *
  * 没有 items（早期版本没抽出来）时就只给概览那一节，不编内容。
  */
 export function buildForwardNodes({ tag, version, summary, items, intro, senderName, senderUin }) {
   const uin = Number(senderUin) || 0;
+  const label = version ? version : tag;
   const name = String(senderName ?? "HanaAgent").slice(0, 40);
   const nodes = [];
 
   const overview = [String(intro ?? "").trim(), pickZh(summary)].filter(Boolean).join("\n\n");
   if (overview) {
-    nodes.push({ name: version ? name + " " + version : name, uin, text: clampText(overview, NODE_TEXT_MAX) });
+    nodes.push({
+      name: label ? name + " " + label : name,
+      uin,
+      text: clampText(overview, NODE_TEXT_MAX),
+    });
   }
 
   const list = Array.isArray(items) ? items : [];
   for (const kind of KIND_ORDER) {
     const group = list.filter((item) => item && item.kind === kind);
     if (!group.length) continue;
-    const lines = [];
+    const header = "【" + (KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条】";
+    const lines = [header];
     group.forEach((item, index) => {
       const title = pickZh(item.title);
       const brief = pickZh(item.summary);
@@ -98,7 +108,7 @@ export function buildForwardNodes({ tag, version, summary, items, intro, senderN
       }
     });
     nodes.push({
-      name: (KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条",
+      name: KIND_LABEL[kind] ?? kind,
       uin,
       text: clampText(lines.join("\n"), NODE_TEXT_MAX),
     });
@@ -320,13 +330,13 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     }
   }
 
-  /** 机器人自己的 uin：合并转发的每个节点都要一个发送者，只能填它。 */
-  let selfUinCache = 0;
-  async function resolveSelfUin() {
-    if (selfUinCache > 0) return selfUinCache;
+  /** 机器人自己的 uin 与昵称：合并转发的每个节点都挂它。 */
+  let selfCache = null;
+  async function resolveSelf() {
+    if (selfCache && selfCache.uin > 0) return selfCache;
     const probe = await probeService(sdk);
-    selfUinCache = Number(probe.uin) || 0;
-    return selfUinCache;
+    selfCache = { uin: Number(probe.uin) || 0, nickname: probe.nickname || "HanaAgent" };
+    return selfCache;
   }
 
   /**
@@ -355,18 +365,20 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       : Array.isArray(detail?.digest?.items)
         ? detail.digest.items
         : [];
-    const uin = await resolveSelfUin();
+    const uin = await resolveSelf();
     const nodes = buildForwardNodes({
       tag: version.tag,
       version: typeof version.version === "string" ? version.version : null,
       summary: version.summary?.zh ?? detail?.digest?.summary?.zh ?? "",
       items,
       intro,
-      senderName: "HanaAgent 更新日志",
-      senderUin: uin,
+      // 节点里的名字手机端会被真实昵称覆盖，所以直接用自己的昵称，
+      // 桌面端看到的与手机端一致。
+      senderName: uin.nickname,
+      senderUin: uin.uin,
     });
 
-    if (uin > 0 && nodes.length > 0) {
+    if (uin.uin > 0 && nodes.length > 0) {
       const sent = await sendGroupForward(sdk, group.id, nodes);
       if (sent.ok) return { ok: true, kind: "forward", resId: sent.resId ?? null, nodes: nodes.length };
       warn("合并转发没发出去，退回一句话：" + (sent.message ?? sent.code ?? "未知错误"));

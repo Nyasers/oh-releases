@@ -175,18 +175,19 @@ async function main() {
     const nodes = forward?.payload?.params?.messages ?? [];
     check("节点数 = 概览 + 新功能 + 修复", nodes.length === 3, "实际 " + nodes.length);
     check(
-      "节点作者带着机器人 uin",
+      "节点作者是机器人自己",
       nodes.every((node) => node.data.uin === 1161722058),
       JSON.stringify(nodes.map((n) => n.data.uin)),
     );
     check(
-      "分节名字写了条数",
-      nodes.some((n) => n.data.name === "新功能 · 2 条") && nodes.some((n) => n.data.name === "修复 · 1 条"),
+      "节点名不带条数（手机端会被真昵称盖掉）",
+      nodes[1].data.name === "新功能" && nodes[2].data.name === "修复",
       JSON.stringify(nodes.map((n) => n.data.name)),
     );
     const overview = nodes[0]?.data?.content?.[0]?.data?.text ?? "";
     check("概览里有版本号与文件名", overview.includes("1.2.3") && overview.includes("HanaAgent-Setup-1.2.3.exe"), overview);
     const featureText = nodes[1]?.data?.content?.[0]?.data?.text ?? "";
+    check("分节名写在正文第一行", featureText.startsWith("【新功能 · 2 条】"), featureText.split("\n")[0]);
     check("新功能节点里有条目与细节", featureText.includes("1. 草稿保留") && featureText.includes("只有图片的草稿也能恢复"), featureText);
     check("latest.yml 不在名单里", !overview.includes("latest.yml"), overview);
 
