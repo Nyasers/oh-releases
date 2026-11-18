@@ -21,14 +21,15 @@ import "./downloads.css";
 import "./releases.css";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
 import { SettingsPanel } from "./settings-panel.js";
-import { DownloadsPanel } from "./downloads-panel.js";
+import { TasksPanel } from "./downloads-panel.js";
 
 /**
  * 主页（ui/releases.html 的脚本）。
  *
- * 两个视图共用这一张卡：
+ * 三个视图共用这一张卡：
  *   · 版本 —— 一页翻一个版本，最新的在前
- *   · 设置 —— 轮询间隔、自动下载、下载目录、镜像源
+ *   · 任务 —— 正在下载的、正在传到群的，混在一页
+ *   · 设置 —— 轮询间隔、自动下载、下载目录、镜像源、发到群
  *
  * 设置不再作为宿主设置窗里的独立标签页存在（manifest 里没有 contributes.settings），
  * 而是这一页的一个视图：它们读写的都是本 App 自己的库，放在一起比拆成两处更近。
@@ -254,7 +255,7 @@ function countBadge(counts) {
 
 /** 视图标识：版本内容与设置面板。 */
 const VIEW_RELEASES = "releases";
-const VIEW_DOWNLOADS = "downloads";
+const VIEW_TASKS = "tasks";
 const VIEW_SETTINGS = "settings";
 
 /**
@@ -665,12 +666,12 @@ function StatusHead({ state, counts, unread, onRefresh, onCheck, refreshing, che
             h(Tabs, {
               items: [
                 { value: VIEW_RELEASES, label: h(VersionTabLabel, { unread }) },
-                { value: VIEW_DOWNLOADS, label: "下载" },
+                { value: VIEW_TASKS, label: "任务" },
                 { value: VIEW_SETTINGS, label: "设置" },
               ],
               value: view,
               onChange: onViewChange,
-              ariaLabel: "切换版本、下载与设置",
+              ariaLabel: "切换版本、任务与设置",
               variant: "segmented",
             }),
           ),
@@ -1486,7 +1487,7 @@ function ReleasesCard() {
    * 和设置共用外层的滚动容器与间距，只是内容不同。下载列表可能很长，
    * 所以它自带滚动而不是把整张卡拉高。
    */
-  if (view === VIEW_DOWNLOADS) {
+  if (view === VIEW_TASKS) {
     return h(
       "div",
       { className: "or-card" },
@@ -1497,7 +1498,7 @@ function ReleasesCard() {
         h(
           "div",
           { className: "or-set-view" },
-          h(DownloadsPanel, { onToast: (message, tone) => setNotice(message, tone) }),
+          h(TasksPanel, { onToast: (message, tone) => setNotice(message, tone) }),
         ),
       ),
     );

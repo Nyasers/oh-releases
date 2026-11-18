@@ -3,16 +3,17 @@ import React from "react";
 import { Button, Busy, EmptyState, ErrorState, Tabs, Tooltip } from "@hana/app-sdk/components";
 
 /**
- * 下载视图（ui/src/releases.js 调用）。
+ * 任务视图（ui/src/releases.js 调用）。
  *
- * 一件事：让用户看见下载在干什么，并且能插手。下载仍然从版本页发起，这里只做管理。
+ * 两件事：下载到本地的文件、传到群里的文件。它们都是“正在干活、可能卡住、需要
+ * 有人插手”的活，所以放在同一页里看，不分成两个入口。
  *
- * 数据全部来自后端 /downloads，那个路由透传常驻下载服务的快照。所以这里看到的
- * 「连接数」是真的在开的连接数，不是页面自己算的估计值。
+ * 下载数据来自 /downloads（透传常驻下载服务的快照，连接数是真开的连接数）；
+ * 传群数据来自 /group/uploads（App 自己的表，一行一个文件）。
  *
  * ## 为什么不自己轮询
  *
- * 有任务在跑的时候才轮询（1 秒一拍），全部结束后停下来。没任务还一直问，等于
+ * 有任务在跑的时候才轮询（1 秒一拍），全部结束后慢下来。没任务还一直问，等于
  * 让一个看不见的定时器持续打后端。
  */
 
@@ -61,8 +62,17 @@ const STATE_LABEL = {
   canceled: "已取消",
 };
 
+/** 传群任务的阶段名。与库里 group_uploads.state 一一对应。 */
+const UPLOAD_STATE_LABEL = {
+  preparing: "准备中",
+  uploading: "传群中",
+  done: "已传完",
+  failed: "失败",
+};
+
 /** 只有这几个状态还需要持续刷新。 */
 const ACTIVE_STATES = new Set(["queued", "waiting", "running", "paused"]);
+const ACTIVE_UPLOAD_STATES = new Set(["preparing", "uploading"]);
 
 async function api(path, init) {
   const response = await hana.api.fetch(path, init);
@@ -387,9 +397,69 @@ function DownloadRow({ item, onAction, busyKey, mode }) {
   );
 }
 
+/**
+ * 一份文件在群里的状态。
+ *
+ * 传完的不列出来：那一列只在真出问题时才说话，页面上也一样。
+ */
+function UploadRow({ item, onRetry, busy }) {
+  const state = item.state;
+  const label = UPLOAD_STATE_LABEL[state] ?? state;
+  const pct = percentOf(item.sent, item.total);
+
+  return h(
+    "div",
+    { className: "or-dl-row or-dl-row--" + (state === "failed" ? "failed" : "running") },
+    h(
+      "div",
+      { className: "or-dl-row__head" },
+      h(
+        "div",
+        { className: "or-dl-row__title" },
+        h("span", { className: "or-dl-row__name", title: item.name }, item.name),
+        h("span", { className: "or-dl-row__tag" }, item.tag),
+      ),
+      h("span", { className: "or-dl-row__state or-dl-row__state--" + (state === "failed" ? "failed" : "running") }, label),
+    ),
+    h(
+      "div",
+      { className: "or-dl-bar", role: "progressbar", "aria-valuenow": Math.round(pct ?? 0) },
+      h("div", { className: "or-dl-bar__fill", style: { width: (pct ?? 0) + "%" } }),
+    ),
+    h(
+      "div",
+      { className: "or-dl-row__foot" },
+      h(
+        "div",
+        { className: "or-dl-row__meta" },
+        h(
+          "span",
+          { className: "or-dl-row__size" },
+          item.total ? formatBytes(item.sent ?? 0) + " / " + formatBytes(item.total) : "大小未知",
+          pct !== null ? "  ·  " + pct.toFixed(1) + "%" : null,
+        ),
+        item.error
+          ? h("span", { className: "or-dl-row__error", title: item.error }, String(item.error))
+          : null,
+      ),
+      state === "failed"
+        ? h(
+            "div",
+            { className: "or-dl-row__actions" },
+            h(
+              Button,
+              { variant: "primary", size: "sm", loading: busy, onClick: () => onRetry(item) },
+              "重传",
+            ),
+          )
+        : null,
+    ),
+  );
+}
+
 // ---------------------------------------------------------------- 主体
 
-export function DownloadsPanel({ onToast }) {
+export function TasksPanel({ onToast }) {
   const [data, setData] = React.useState(null);
   const [error, setError] = React.useState(null);
   const [loading, setLoading] = React.useState(true);
@@ -413,14 +483,22 @@ export function DownloadsPanel({ onToast }) {
     }
   }, []);
   const [busyKey, setBusyKey] = React.useState(null);
+  /** 传群那边的行，一行一份文件。 */
+  const [uploads, setUploads] = React.useState([]);
+  const [uploadBusy, setUploadBusy] = React.useState(null);
   const [limitBusy, setLimitBusy] = React.useState(false);
   /** 用户手动改了连接数后，用这个值覆盖服务返回的旧值，避免闪回。 */
   const [pendingLimit, setPendingLimit] = React.useState(null);
 
   const load = React.useCallback(async () => {
     try {
-      const next = await api("downloads");
+      const [next, uploadPage] = await Promise.all([
+        api("downloads"),
+        // 传群的任务读 App 自己的表；它读不到不该把下载一并砸了。
+        api("group/uploads").catch(() => null),
+      ]);
       setData(next);
+      if (uploadPage) setUploads(Array.isArray(uploadPage.items) ? uploadPage.items : []);
       setError(null);
       return next;
     } catch (loadError) {
@@ -445,7 +523,9 @@ export function DownloadsPanel({ onToast }) {
    * 所以：有活跃任务时快轮询（速度要跟得上），没有时慢轮询（只为发现新任务）。
    * 慢轮询的代价很小：一次 /downloads 只是读内存快照。
    */
-  const hasActive = (data?.downloads ?? []).some((item) => ACTIVE_STATES.has(item.state));
+  const hasActive =
+    (data?.downloads ?? []).some((item) => ACTIVE_STATES.has(item.state)) ||
+    uploads.some((item) => ACTIVE_UPLOAD_STATES.has(item.state));
   React.useEffect(() => {
     const timer = setInterval(
       () => {
@@ -525,8 +605,28 @@ export function DownloadsPanel({ onToast }) {
     [load, onToast],
   );
 
+  /** 重传一份：走与主页同一套接口，同样的去重与卡券。 */
+  const retryUpload = React.useCallback(
+    async (item) => {
+      setUploadBusy(item.tag + "/" + item.name);
+      try {
+        await api("group/upload", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ tag: item.tag, name: item.name }),
+        });
+        await load();
+      } catch (retryError) {
+        onToast?.(retryError.message, "error");
+      } finally {
+        setUploadBusy(null);
+      }
+    },
+    [load, onToast],
+  );
+
   if (loading && !data) {
-    return h("div", { className: "or-state" }, h(Busy, { label: "正在读取下载任务…" }));
+    return h("div", { className: "or-state" }, h(Busy, { label: "正在读取任务…" }));
   }
 
   if (error && !data) {
@@ -534,7 +634,7 @@ export function DownloadsPanel({ onToast }) {
       "div",
       { className: "or-state" },
       h(ErrorState, {
-        title: "读不到下载任务",
+        title: "读不到任务",
         message: error.message,
         action: h(Button, { variant: "secondary", size: "sm", onClick: load }, "重试"),
       }),
@@ -556,7 +656,58 @@ export function DownloadsPanel({ onToast }) {
 
   const downloads = data?.downloads ?? [];
   const pool = { ...(data?.pool ?? {}), limit: pendingLimit ?? data?.pool?.limit };
-  const activeCount = downloads.filter((item) => item.state === "running").length;
+  // 传完的不列出来：这一页只装还没完的活。
+  const pendingUploads = uploads.filter((item) => item.state !== "done");
+  const activeCount =
+    downloads.filter((item) => item.state === "running").length +
+    pendingUploads.filter((item) => ACTIVE_UPLOAD_STATES.has(item.state)).length;
+
+  const sections = [];
+  if (pendingUploads.length) {
+    sections.push(
+      h(
+        "section",
+        { className: "or-task-sec", key: "upload" },
+        h(
+          "div",
+          { className: "or-task-sec__head" },
+          h("span", { className: "or-task-sec__title" }, "传群"),
+          h("span", { className: "or-task-sec__count" }, String(pendingUploads.length)),
+        ),
+        h(
+          "div",
+          { className: "or-dl-list" },
+          pendingUploads.map((item) =>
+            h(UploadRow, {
+              key: item.tag + "/" + item.name,
+              item,
+              onRetry: retryUpload,
+              busy: uploadBusy === item.tag + "/" + item.name,
+            }),
+          ),
+        ),
+      ),
+    );
+  }
+  if (downloads.length) {
+    sections.push(
+      h(
+        "section",
+        { className: "or-task-sec", key: "download" },
+        h(
+          "div",
+          { className: "or-task-sec__head" },
+          h("span", { className: "or-task-sec__title" }, "下载"),
+          h("span", { className: "or-task-sec__count" }, String(downloads.length)),
+        ),
+        h(
+          "div",
+          { className: "or-dl-list" },
+          downloads.map((item) => h(DownloadRow, { key: item.key, item, onAction: act, busyKey, mode })),
+        ),
+      ),
+    );
+  }
 
   return h(
     "div",
@@ -572,19 +723,15 @@ export function DownloadsPanel({ onToast }) {
       onModeChange: changeMode,
     }),
 
-    downloads.length === 0
-      ? h(
+    sections.length
+      ? sections
+      : h(
           "div",
           { className: "or-state" },
           h(EmptyState, {
-            title: "还没有下载任务",
-            message: "在版本页选中一个文件点下载，它会出现在这里。",
+            title: "还没有任务",
+            message: "在版本页选中文件点下载，或在设置里手动发一版，任务会出现在这里。",
           }),
-        )
-      : h(
-          "div",
-          { className: "or-dl-list" },
-          downloads.map((item) => h(DownloadRow, { key: item.key, item, onAction: act, busyKey, mode })),
         ),
   );
 }
