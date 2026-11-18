@@ -513,6 +513,33 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
   const reachable = service?.service?.reachable === true;
   const online = service?.service?.online === true;
   const currentId = group.id || "";
+  // 手动发一次：正常情况根本用不上，自动流程会在新版下完之后自己跑。
+  const [pushing, setPushing] = React.useState(false);
+  const [pushNote, setPushNote] = React.useState(null);
+
+  const pushLatest = async () => {
+    if (pushing) return;
+    setPushing(true);
+    setPushNote(null);
+    try {
+      const page = await api("releases?limit=1&offset=0");
+      const latest = Array.isArray(page?.items) ? page.items[0] : null;
+      if (!latest) {
+        setPushNote("库里还没有任何版本，先跑一次检查。");
+        return;
+      }
+      await api("group/upload", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tag: latest.tag }),
+      });
+      setPushNote("已排上 " + latest.tag + "，进度看主页上的资产行。");
+    } catch (error) {
+      setPushNote("没发起成功：" + (error?.message ?? "未知错误"));
+    } finally {
+      setPushing(false);
+    }
+  };
 
   const folderOptions = [{ value: "", label: "根目录" }];
   for (const item of folders) folderOptions.push({ value: item.name, label: item.name });
@@ -648,13 +675,36 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
     h(SettingsRow, {
       label: "发送更新内容",
       hint: group.announce
-        ? "文件传完后发一条合并转发：版本与摘要、新功能 / 修复 / 改进 / 迁移各一节，最后一节 Assets 列真传上去的几份（文件名、大小、sha256）。"
+        ? "文件传完后发一条合并转发：第一句是这版摘要，之后一条变更一条，最后是本版真传上去的几份（文件名、大小、sha256）。"
         : "只传文件，不在群里发消息。",
       control: h(Switch, {
         checked: group.announce !== false,
         onChange: (next) => onPatch({ announce: next }),
         ariaLabel: "发送更新内容",
       }),
+    }),
+    h(SettingsRow, {
+      label: "手动发一次",
+      layout: "stacked",
+      hint:
+        "平时用不上——新版本下完之后自动就发。只有补发、或者上一轮彻底没发出去时，用这里把最新一版重新排上队：" +
+        "已经传成功的文件会跳过，这一版在这个群已经发过卡也不会重发。",
+      control: h(
+        Inline,
+        { gap: "sm", align: "center", wrap: true },
+        h(
+          Button,
+          {
+            variant: "secondary",
+            size: "sm",
+            loading: pushing,
+            disabled: !online || !group.id || !(group.suffixes ?? []).length,
+            onClick: pushLatest,
+          },
+          "把最新一版发到群",
+        ),
+        pushNote ? h("span", { className: "or-set-muted" }, pushNote) : null,
+      ),
     }),
   );
 }

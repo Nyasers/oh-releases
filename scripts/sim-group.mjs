@@ -465,7 +465,7 @@ async function main() {
       source: "auto",
     });
     check("第一次发了转发", first.calls.some((call) => call.payload.action === "send_group_forward_msg"));
-    check("库里记下已通知", store.getState("group_announced:v1.2.3", null) === "1");
+    check("库里记下已通知", store.getState("group_announced:995019322:v1.2.3", null) === "1");
 
     // 后来把 zip 也勾上了：补传成功，但不再重发一张卡。
     const second = makeSdk();
@@ -476,6 +476,15 @@ async function main() {
     }).pushVersion(VERSION, { source: "retry" });
     check("补传了 zip", out.uploaded.length === 1 && out.uploaded[0].includes(".zip"), JSON.stringify(out.uploaded));
     check("没有再发转发", !second.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+
+    // 换一个群发布：同一版在新群里也该有那张卡。
+    const third = makeSdk();
+    await createGroupPusher({
+      ...base,
+      sdk: third,
+      getSettings: () => settingsWithGroup({ id: "1134314543", suffixes: ["exe", "zip"] }),
+    }).pushVersion(VERSION, { source: "auto" });
+    check("换群会再发一张卡", third.calls.some((call) => call.payload.action === "send_group_forward_msg"));
   });
 
   await scenario("14. 关掉发送更新内容：只传文件", async ({ store }) => {

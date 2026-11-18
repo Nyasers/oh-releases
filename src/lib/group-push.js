@@ -594,9 +594,10 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     const uploaded = results.filter((item) => item.ok && !item.skipped);
     const failed = results.filter((item) => !item.ok);
 
-    // 4. 通知群：只在这次真的传上去东西时发，且这一版只发一次——后面补传
-    //    成功的那几份不再重新吆喝一遍，免得群里出现同一版的两张卡。
-    const announcedKey = "group_announced:" + version.tag;
+    // 4. 通知群：只在这次真的传上去东西时发，且这一版在每个群里只发一次——后面补传
+    //    成功的那几份不再重新吆喝一遍，免得群里出现同一版的两张卡。换群发布是另一回事，
+    //    所以钥匙里带群号。
+    const announcedKey = "group_announced:" + group.id + ":" + version.tag;
     let announced = null;
     if (group.announce !== false && uploaded.length > 0 && store.getState(announcedKey, null) !== "1") {
       announced = await announce({ version, group, files: uploaded.map((item) => item.name) });
