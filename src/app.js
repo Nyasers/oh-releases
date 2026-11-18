@@ -1803,10 +1803,15 @@ export default defineApp(async (sdk) => {
         const version = store.getVersion(tag);
         if (!version) return fail(c, 404, "VERSION_NOT_FOUND", "库里没有版本 " + tag);
 
-        // 不带 name：把这个版本勾选的全部传一遍（走完整的通知流程）。
+        // 不带 name：补一次整版。先把手动勾过的文件补齐，再把已落地的传上去。
         if (!name) {
-          void groupPush
-            .pushVersion(
+          void (async () => {
+            try {
+              if (currentSettings().autoDownloadSuffixes.length > 0) await autoDownload(version);
+            } catch (error) {
+              logWarn("oh-releases 手动发版前补下载失败：" + messageOf(error));
+            }
+            await groupPush.pushVersion(
               {
                 tag,
                 version: version.digest?.version ?? null,
@@ -1815,8 +1820,8 @@ export default defineApp(async (sdk) => {
               },
               // 手动发一版一律重传：用户点这个按钮不是为了听“已经传过了”。
               { source: "manual", force: true },
-            )
-            .catch((error) => logWarn("oh-releases 手动发版本失败：" + messageOf(error)));
+            );
+          })().catch((error) => logWarn("oh-releases 手动发版本失败：" + messageOf(error)));
           return c.json({ ok: true, started: true, tag, groupId: settings.group.id });
         }
 
@@ -1825,7 +1830,8 @@ export default defineApp(async (sdk) => {
         }
         void groupPush
           .pushAsset(tag, name, { source: "manual", force })
-          .catch((error) => logWarn("oh-releases 手动传文件失败：" + messageOf(error)));        return c.json({ ok: true, started: true, tag, name, groupId: settings.group.id });
+          .catch((error) => logWarn("oh-releases 手动传文件失败：" + messageOf(error)));
+        return c.json({ ok: true, started: true, tag, name, groupId: settings.group.id });
       }),
     );
 
