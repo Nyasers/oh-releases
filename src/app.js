@@ -584,8 +584,32 @@ export default defineApp(async (sdk) => {
   /** 群列表缓存：它一天也不变一次，而设置页每打开一次就问一遍。 */
   let groupListCache = { at: 0, value: null };
 
+  /**
+   * 群文件夹缓存，按群号分开。
+   *
+   * 设置页换群的时候要立刻换出那个群的文件夹，不能让人再点一次刷新；文件夹名又
+   * 几乎不变，所以存着就行。刷新（refresh=1）会绕过它。
+   */
+  const folderCaches = new Map();
+
+  async function foldersOf(groupId, { force = false } = {}) {
+    const cached = folderCaches.get(groupId);
+    if (!force && cached && Date.now() - cached.at < 60000) {
+      return { folders: cached.folders, foldersError: null };
+    }
+    const listed = await listFolders(sdk, groupId);
+    if (!listed.ok) {
+      return {
+        folders: null,
+        foldersError: { code: listed.code ?? "FOLDER_LIST_FAILED", message: listed.message ?? "拿不到群文件夹" },
+      };
+    }
+    folderCaches.set(groupId, { at: Date.now(), folders: listed.folders });
+    return { folders: listed.folders, foldersError: null };
+  }
+
   /** 读服务状态与群列表。force 为真时绕过缓存。 */
-  async function groupSnapshot({ force = false } = {}) {
+  async function groupSnapshot({ force = false, groupId = null } = {}) {
     const service = await probeService(sdk);
     const settings = currentSettings().group;
     let groups = null;
@@ -605,12 +629,14 @@ export default defineApp(async (sdk) => {
     }
 
     // 群文件里的文件夹：设置页拿它当选项，不然名字只能靠手敲，敲错一个字符就传错地方。
+    // groupId 给了就看那个群（设置页换群时立刻要新的那份），否则看已保存的那个。
+    const wanted = typeof groupId === "string" && /^\d{5,12}$/.test(groupId) ? groupId : settings.id;
     let folders = null;
     let foldersError = null;
-    if (service.reachable && service.online && /^\d{5,12}$/.test(settings.id)) {
-      const listed = await listFolders(sdk, settings.id);
-      if (listed.ok) folders = listed.folders;
-      else foldersError = { code: listed.code ?? "FOLDER_LIST_FAILED", message: listed.message ?? "拿不到群文件夹" };
+    if (service.reachable && service.online && /^\d{5,12}$/.test(wanted)) {
+      const listed = await foldersOf(wanted, { force });
+      folders = listed.folders;
+      foldersError = listed.foldersError;
     }
 
     return { service, groups, groupsError, folders, foldersError, settings };
@@ -1806,7 +1832,11 @@ export default defineApp(async (sdk) => {
       "/group",
       route(async (c) => {
         const force = c.req.query("refresh") === "1";
-        const snapshot = await groupSnapshot({ force });
+        const asked = c.req.query("group");
+        const snapshot = await groupSnapshot({
+          force,
+          groupId: typeof asked === "string" && asked ? asked : null,
+        });
         sweepStaleUploads(store);
         return c.json({
           ok: true,

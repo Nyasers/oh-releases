@@ -508,10 +508,52 @@ function AssetSuffixRow({ title, hintIdle, hintActive, emptyHint, choices, selec
  */
 function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHanaOneBot }) {
   const groups = Array.isArray(service?.groups) ? service.groups : [];
-  const folders = Array.isArray(service?.folders) ? service.folders : [];
   const reachable = service?.service?.reachable === true;
   const online = service?.service?.online === true;
   const currentId = group.id || "";
+  // 文件夹跟着群走：切群立刻取那个群那一份，不等手动刷新。
+  const [folders, setFolders] = React.useState(() => ({
+    groupId: currentId,
+    items: Array.isArray(service?.folders) ? service.folders : [],
+    error: service?.foldersError ?? null,
+    loading: false,
+  }));
+
+  // 上面把服务重新探了一遍（点了“刷新”）：采纳新的那份。
+  React.useEffect(() => {
+    if (!service?.service?.online) return;
+    if (folders.groupId !== currentId) return;
+    setFolders((prev) => ({
+      ...prev,
+      items: Array.isArray(service.folders) ? service.folders : prev.items,
+      error: service.foldersError ?? null,
+      loading: false,
+    }));
+  }, [service?.folders, service?.foldersError, service?.service?.online, currentId]);
+
+  React.useEffect(() => {
+    if (!currentId || !service?.service?.online) return;
+    if (folders.groupId === currentId && folders.items.length) return;
+    let alive = true;
+    setFolders((prev) => ({ ...prev, groupId: currentId, loading: true, error: null }));
+    api("group?group=" + encodeURIComponent(currentId))
+      .then((payload) => {
+        if (!alive) return;
+        setFolders({
+          groupId: currentId,
+          items: Array.isArray(payload?.folders) ? payload.folders : [],
+          error: payload?.foldersError ?? null,
+          loading: false,
+        });
+      })
+      .catch((error) => {
+        if (!alive) return;
+        setFolders({ groupId: currentId, items: [], error: { message: error.message }, loading: false });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [currentId, service?.service?.online]);
   // 手动发一次：正常情况根本用不上，自动流程会在新版下完之后自己跑。
   const [pushing, setPushing] = React.useState(false);
   const [pushNote, setPushNote] = React.useState(null);
@@ -541,9 +583,9 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
   };
 
   const folderOptions = [{ value: "", label: "根目录" }];
-  for (const item of folders) folderOptions.push({ value: item.name, label: item.name });
+  for (const item of folders.items) folderOptions.push({ value: item.name, label: item.name });
   // 已选但不在列表里（刚建、或列表没拉回来）：补一条，不然控件显示空白。
-  if (group.folder && !folders.some((item) => item.name === group.folder)) {
+  if (group.folder && !folders.items.some((item) => item.name === group.folder)) {
     folderOptions.push({ value: group.folder, label: group.folder });
   }
 
@@ -617,7 +659,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
         h(
           Button,
           { variant: "ghost", size: "sm", loading: refreshing, onClick: onRefresh },
-          "刷新群列表",
+          "刷新",
         ),
       ),
     });
@@ -635,7 +677,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
       hint:
         online
           ? "发之前先确认这个群里的人是该收到安装包的。"
-          : "HanaOneBot 上线后才能选群。先到它那边登录，再回来点“刷新群列表”。",
+          : "HanaOneBot 上线后才能选群。先到它那边登录，再回来点“刷新”。",
       control: h(Select, {
         options,
         value: currentId,
@@ -659,10 +701,11 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
           onChange: (next) => onPatch({ folder: next }),
           ariaLabel: "群里的文件夹",
           className: "or-set-groupselect",
-          disabled: !reachable,
+          disabled: !reachable || folders.loading,
         }),
-        service?.foldersError
-          ? h("span", { className: "or-set-muted" }, "文件夹列表没拿到：" + service.foldersError.message)
+        folders.loading ? h("span", { className: "or-set-muted" }, "正在读文件夹…") : null,
+        folders.error
+          ? h("span", { className: "or-set-muted" }, "文件夹列表没拿到：" + folders.error.message)
           : null,
       ),
     }),
