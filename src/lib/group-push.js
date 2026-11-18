@@ -375,11 +375,12 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     if (inflight.has(key)) return { ok: true, started: false, already: true, key, message: "这份文件正在传" };
 
     const existing = store.getGroupUpload(tag, name);
-    const sameGroup = Boolean(existing) && String(existing.groupId) === String(group.id);
-    // 这份文件在传之前到底在不在群里。库里记 done 也可能早被人删了，所以实际看一眼。
-    const wasPresent = sameGroup && existing.state === "done" ? await remoteHas(group, name) : false;
-    if (!force && sameGroup && existing.state === "done" && wasPresent !== false) {
-      return { ok: true, skipped: "already-uploaded", tag, name, fileId: existing.fileId, wasPresent: true };
+    const sameGroupDone = Boolean(existing) && existing.state === "done" && String(existing.groupId) === String(group.id);
+    // 到底传过没有，看群里有没有这份文件，不看本地记账：记账会被换群、清理、
+    // 重装弄乱，而群文件是实打实的。问不到时才退回信记账。
+    const wasPresent = await remoteHas(group, name);
+    if (!force && (wasPresent === true || (wasPresent === null && sameGroupDone))) {
+      return { ok: true, skipped: "already-uploaded", tag, name, fileId: existing?.fileId ?? null, wasPresent: true };
     }
 
     const attempts = (existing && String(existing.groupId) === String(group.id) ? existing.attempts : 0) + 1;

@@ -1854,8 +1854,8 @@ export default defineApp(async (sdk) => {
                 summary: version.digest?.summary ?? null,
                 assets: version.assets,
               },
-              // 手动发一版一律重传：用户点这个按钮不是为了听“已经传过了”。
-              { source: "manual", force: true },
+              // 手动发一版也遵守“群里有就不再传”：它的意义是补齐，不是重传一遍。
+              { source: "manual" },
             );
           })().catch((error) => logWarn("oh-releases 手动发版本失败：" + messageOf(error)));
           return c.json({ ok: true, started: true, tag, groupId: settings.group.id });

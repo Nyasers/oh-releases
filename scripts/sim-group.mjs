@@ -619,6 +619,21 @@ async function main() {
       !sdk.calls.slice(before).some((call) => call.payload.action === "send_group_forward_msg"),
       JSON.stringify(sdk.calls.slice(before).map((call) => call.payload.action)),
     );
+
+    // 库里没记录、但群里已经有这份文件（换群、清库、重装之后常见）：也不重传。
+    const bare = makeSdk({ filesByFolder: { "": [EXE, ZIP] } });
+    const bareOut = await createGroupPusher({
+      sdk: bare,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    }).pushVersion({ ...VERSION, tag: "v9.9.9" }, { source: "auto" });
+    check(
+      "群文件在就不重传（不看本地记账）",
+      bareOut.uploaded.length === 0 && bareOut.results.every((item) => item.skipped),
+      JSON.stringify(bareOut.results),
+    );
+    check("这一个还没发过卡，补发一张", bare.calls.some((call) => call.payload.action === "send_group_forward_msg"));
   });
 
   await scenario("14. 关掉发送更新内容：只传文件", async ({ store }) => {
