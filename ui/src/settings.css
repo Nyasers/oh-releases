@@ -377,6 +377,15 @@
   padding-bottom: var(--hs-space-4);
 }
 
+/* 已连接那条提示里的“刷新群列表”：文字在左，按钮靠右。 */
+.or-set-health {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--hs-space-12);
+  flex-wrap: wrap;
+}
+
 /* ── 区块间距 ─────────────────────────────────────────────────────── */
 /*
  * SettingsSection 渲染的是 <section>，自带 margin-bottom: 40px；外层 SettingsStack

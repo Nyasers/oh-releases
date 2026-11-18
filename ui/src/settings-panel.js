@@ -600,14 +600,26 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
     return h(Notice, {
       tone: "info",
       title: "已连接 HanaOneBot",
-      children:
-        "登录账号 " +
-        (service.service?.nickname || "（无名）") +
-        " (" +
-        (service.service?.uin ?? "?") +
-        ")，能看到 " +
-        (Array.isArray(service.groups) ? service.groups.length : 0) +
-        " 个群。",
+      children: h(
+        "div",
+        { className: "or-set-health" },
+        h(
+          "span",
+          null,
+          "登录账号 " +
+            (service.service?.nickname || "（无名）") +
+            " (" +
+            (service.service?.uin ?? "?") +
+            ")，能看到 " +
+            (Array.isArray(service.groups) ? service.groups.length : 0) +
+            " 个群。",
+        ),
+        h(
+          Button,
+          { variant: "ghost", size: "sm", loading: refreshing, onClick: onRefresh },
+          "刷新群列表",
+        ),
+      ),
     });
   })();
 
@@ -624,21 +636,16 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
         online
           ? "发之前先确认这个群里的人是该收到安装包的。"
           : "HanaOneBot 上线后才能选群。先到它那边登录，再回来点“刷新群列表”。",
-      control: h(
-        Inline,
-        { gap: "sm", align: "center", wrap: true },
-        h(Select, {
-          options,
-          value: currentId,
-          onChange: (next) => {
-            const picked = groups.find((item) => item.id === next) ?? null;
-            onPatch({ id: next, name: picked ? picked.name : next ? group.name : "" });
-          },
-          ariaLabel: "发到哪个群",
-          className: "or-set-groupselect",
-        }),
-        h(Button, { variant: "ghost", size: "sm", loading: refreshing, onClick: onRefresh }, "刷新群列表"),
-      ),
+      control: h(Select, {
+        options,
+        value: currentId,
+        onChange: (next) => {
+          const picked = groups.find((item) => item.id === next) ?? null;
+          onPatch({ id: next, name: picked ? picked.name : next ? group.name : "" });
+        },
+        ariaLabel: "发到哪个群",
+        className: "or-set-groupselect",
+      }),
     }),
     h(SettingsRow, {
       label: "群里的文件夹",
