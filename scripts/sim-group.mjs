@@ -52,6 +52,7 @@ function makeSdk({
   folders = [],
   createFolderOk = false,
   failMessageAt = 0,
+  failForward = false,
 } = {}) {
   const calls = [];
   const counters = new Map();
@@ -120,6 +121,9 @@ function makeSdk({
           return { status: "ok", retcode: 0, data: { message_id: 700 + messageCount } };
         }
         if (payload.method === "call" && payload.action === "send_group_forward_msg") {
+          if (failForward) {
+            return { status: "failed", retcode: 1400, data: null, error: "转发被拒" };
+          }
           return { status: "ok", retcode: 0, data: { res_id: "RES-1", message_id: 900 } };
         }
         return { status: "failed", retcode: 1400, data: null, error: "unexpected action " + payload.action };
@@ -145,9 +149,17 @@ const VERSION = {
     { id: "release-3", kind: "fix", title: { zh: "三处崩溃" }, summary: { zh: "修了三处崩溃。" } },
   ],
   assets: [
-    { name: "HanaAgent-Setup-1.2.3.exe", size: 598 * 1024 * 1024 },
-    { name: "HanaAgent-1.2.3-macOS-arm64.zip", size: 537 * 1024 * 1024 },
-    { name: "latest.yml", size: 380 },
+    {
+      name: "HanaAgent-Setup-1.2.3.exe",
+      size: 598 * 1024 * 1024,
+      sha256: "a".repeat(64),
+    },
+    {
+      name: "HanaAgent-1.2.3-macOS-arm64.zip",
+      size: 537 * 1024 * 1024,
+      sha256: "b".repeat(64),
+    },
+    { name: "latest.yml", size: 380, sha256: "c".repeat(64) },
   ],
 };
 
@@ -204,21 +216,31 @@ async function main() {
     check("库里两行 done", rows.length === 2 && rows.every((row) => row.state === "done"), JSON.stringify(rows));
     check("file_id 落库", rows.every((row) => typeof row.fileId === "string" && row.fileId.startsWith("FILE-")), JSON.stringify(rows));
 
-    check("没有用合并转发", !sdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
-    const messages = sentMessages(sdk);
-    check("发了 4 条：概览 / 新功能 / 修复 / Assets", messages.length === 4, "实际 " + messages.length);
-    check("第一条是版本与摘要", messages[0].startsWith("HanaAgent 1.2.3") && messages[0].includes("修了三处崩溃，换了新图标。"), messages[0]);
-    check("计数写在第一条", messages[0].includes("新功能 2 · 修复 1"), messages[0]);
-    check("第二节是变更", messages[1].startsWith("新功能 · 2 条"), messages[1].split("\n")[0]);
-    check("重要条目带标记", messages[1].includes("1. 草稿保留 ［重要］"), messages[1]);
-    check("条目里有补充细节", messages[1].includes("· 只有图片的草稿也能恢复。"), messages[1]);
-    check("最后一条是 Assets", messages[3].startsWith("Assets · 3 个文件"), messages[3].split("\n")[0]);
-    check("Assets 带大小", messages[3].includes("HanaAgent-Setup-1.2.3.exe  598 MB"), messages[3]);
-    check("Assets 里安装包排在前面", messages[3].indexOf(".exe") < messages[3].indexOf(".zip"), messages[3]);
+    check("没有退成普通文字", !sdk.calls.some((call) => call.payload.action === "send_group_msg"));
+    const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
+    check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
+    const nodes = forward?.payload?.params?.messages ?? [];
+    check("节点数 = 概览 + 新功能 + 修复 + Assets", nodes.length === 4, "实际 " + nodes.length);
+    check("节点作者是机器人自己", nodes.every((node) => node.data.uin === 1161722058), JSON.stringify(nodes.map((n) => n.data.uin)));
+
+    const overview = nodes[0]?.data?.content?.[0]?.data?.text ?? "";
+    check("第一条是版本与摘要", overview.startsWith("HanaAgent 1.2.3") && overview.includes("修了三处崩溃，换了新图标。"), overview);
+    check("计数写在第一条", overview.includes("新功能 2 · 修复 1"), overview);
+
+    const featureText = nodes[1]?.data?.content?.[0]?.data?.text ?? "";
+    check("分节标签写在正文第一行", featureText.startsWith("【新功能 · 2 条】"), featureText.split("\n")[0]);
+    check("重要条目带标记", featureText.includes("1. 草稿保留 ［重要］"), featureText);
+    check("条目里有补充细节", featureText.includes("· 只有图片的草稿也能恢复。"), featureText);
+
+    const assetText = nodes[3]?.data?.content?.[0]?.data?.text ?? "";
+    check("Assets 只列真传上去的两份", assetText.startsWith("【Assets · 2 个文件】"), assetText.split("\n")[0]);
+    check("Assets 带文件名与大小", assetText.includes("1. HanaAgent-Setup-1.2.3.exe（598 MB）"), assetText);
+    check("Assets 带 sha256", assetText.includes("sha256 " + "a".repeat(64)), assetText);
+    check("没传的 latest.yml 不出现", !assetText.includes("latest.yml"), assetText);
 
     const lastUploadJob = sdk.calls.map((call) => call.payload.action).lastIndexOf("hana_get_upload_job");
-    const firstMessageAt = sdk.calls.findIndex((call) => call.payload.action === "send_group_msg");
-    check("消息在全部上传结束之后", firstMessageAt > lastUploadJob, firstMessageAt + " vs " + lastUploadJob);
+    const forwardAt = sdk.calls.findIndex((call) => call.payload.action === "send_group_forward_msg");
+    check("转发在上传全部结束之后", forwardAt > lastUploadJob, forwardAt + " vs " + lastUploadJob);
     check("推了进度事件", events.some((e) => e.payload.state === "uploading") && events.some((e) => e.payload.state === "done"));
   });
 
@@ -234,7 +256,7 @@ async function main() {
     const sdk = makeSdk();
     const out = await createGroupPusher({ ...deps, sdk }).pushVersion(VERSION, { source: "auto" });
     check("没有新上传", out.uploaded.length === 0, JSON.stringify(out.uploaded));
-    check("没有发消息", sentMessages(sdk).length === 0);
+    check("没有发转发也没发文字", !sdk.calls.some((call) => call.payload.action === "send_group_forward_msg" || call.payload.action === "send_group_msg"));
     check("没有重新入队", !sdk.calls.some((call) => call.payload.action === "hana_upload_group_file"));
   });
 
@@ -250,7 +272,7 @@ async function main() {
     check("整体失败", out.ok === false);
     const rows = store.listGroupUploadsForTag("v1.2.3");
     check("两行都记失败", rows.length === 2 && rows.every((row) => row.state === "failed"), JSON.stringify(rows));
-    check("没有发消息", sentMessages(sdk).length === 0);
+    check("没有发转发", !sdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
   });
 
   await scenario("4. 轮询抖动：两次查询失败后照旧成功", async ({ store }) => {
@@ -322,8 +344,8 @@ async function main() {
     check("记成 failed 且带原因", row?.state === "failed" && row?.error === "下载失败", JSON.stringify(row));
   });
 
-  await scenario("8. 发到第三条被拒：如实报已发几条", async ({ store }) => {
-    const sdk = makeSdk({ failMessageAt: 3 });
+  await scenario("8. 转发被拒：退成普通消息", async ({ store }) => {
+    const sdk = makeSdk({ failForward: true });
     const pusher = createGroupPusher({
       sdk,
       store,
@@ -332,8 +354,10 @@ async function main() {
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("上传仍然成功", out.uploaded.length === 1, JSON.stringify(out));
-    check("通知记成失败", out.announced?.ok === false, JSON.stringify(out.announced));
-    check("说了已发 2 条 / 共 4 条", out.announced?.sent === 2 && out.announced?.total === 4, JSON.stringify(out.announced));
+    check("退成普通消息", out.announced?.kind === "text", JSON.stringify(out.announced));
+    const messages = sentMessages(sdk);
+    check("正文逐条发全了", messages.length === 4, "实际 " + messages.length);
+    check("退路里也有 Assets", messages[3].startsWith("【Assets · 1 个文件】"), messages[3].split("\n")[0]);
   });
 
   await scenario("9. 指定的群文件夹：先换成 id 再传", async ({ store }) => {
@@ -389,7 +413,8 @@ async function main() {
       ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
     });
     await pusher.pushVersion(VERSION, { source: "auto" });
-    const first = sentMessages(sdk)[0] ?? "";
+    const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
+    const first = forward?.payload?.params?.messages?.[0]?.data?.content?.[0]?.data?.text ?? "";
     check("开头是版本号", first.startsWith("HanaAgent 1.2.3"), first.split("\n")[0]);
     check("带发布日期", /发布于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(first), first);
     check("带上一版", first.includes("上一版 v1.2.2"), first);

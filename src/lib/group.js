@@ -27,6 +27,7 @@ export const ACTIONS = {
   rootFiles: "get_group_root_files",
   createFolder: "create_group_file_folder",
   sendMessage: "send_group_msg",
+  sendForward: "send_group_forward_msg",
 };
 
 /**
@@ -255,4 +256,30 @@ export async function sendGroupText(sdk, groupId, text) {
   );
   if (!result.ok) return result;
   return { ok: true, messageId: Number(result.data?.message_id) || null };
+}
+
+/**
+ * 在群里发一条合并转发。
+ *
+ * 节点只给 text，名字用分节标签（桌面端显示它，手机端仍显示机器人昵称）；uin
+ * 必须是机器人自己的真号——转发节点的发送者得是个正数，也只能是它本人。
+ */
+export async function sendGroupForward(sdk, groupId, nodes) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  if (list.length === 0) return { ok: true, skipped: true };
+  const messages = list.map((node) => ({
+    type: "node",
+    data: {
+      name: String(node.name ?? "").slice(0, 40) || "HanaAgent",
+      uin: Number(node.uin),
+      content: [{ type: "text", data: { text: String(node.text ?? "") } }],
+    },
+  }));
+  const result = await callAction(sdk, ACTIONS.sendForward, { group_id: Number(groupId), messages }, 30000);
+  if (!result.ok) return result;
+  return {
+    ok: true,
+    resId: typeof result.data?.res_id === "string" ? result.data.res_id : null,
+    messageId: Number(result.data?.message_id) || null,
+  };
 }

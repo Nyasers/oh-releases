@@ -17,7 +17,9 @@
 import { describeAsset } from "./upstream.js";
 import { groupUploadEnabled } from "./settings.js";
 import {
+  probeService,
   resolveFolder,
+  sendGroupForward,
   sendGroupText,
   startUpload,
   uploadJob,
@@ -99,43 +101,61 @@ export function formatSize(bytes) {
 }
 
 /**
- * 把一批行切成若干段，每段不超过字数上限。宁可多一条消息，也不切在半句话上。
+ * 把一节内容装进一个或多个节点：超过字数上限就开新节点，标题带“（续）”。
+ *
+ * 宁可多一条节点，也不把一条内容切在半句话上。
  */
-function packLines(lines, max = NODE_TEXT_MAX) {
+function nodesFor({ name, uin, header, lines }) {
   const out = [];
   let buffer = [];
-  let used = 0;
+  const continued = () => (header.includes("】") ? header.replace("】", "（续）】") : header + "（续）");
+  let head = header;
+  let used = head.length + 1;
+  const flush = () => {
+    if (!buffer.length) return;
+    out.push({ name, uin, text: head + "\n" + buffer.join("\n") });
+    buffer = [];
+    head = continued();
+    used = head.length + 1;
+  };
   for (const line of lines) {
     const size = String(line).length + 1;
-    if (used + size > max && buffer.length) {
-      out.push(buffer.join("\n"));
-      buffer = [];
-      used = 0;
-    }
+    if (used + size > NODE_TEXT_MAX) flush();
     buffer.push(line);
     used += size;
   }
-  if (buffer.length) out.push(buffer.join("\n"));
+  flush();
   return out;
 }
 
 /**
- * 把一个版本摊成几条纯文本消息，也就是 GitHub 发版说明的机读版。
+ * 把一个版本摊成合并转发的节点，也就是卡片页的纯文字版。
  *
- * 一条消息一节，顺序与 Release 页一致：
- *   1. 版本标题、发布信息、摘要、各类计数
+ * 一条节点一节，顺序与 Release 页一致：
+ *   1. 版本标题、发布信息、摘要、各类条数
  *   2. 新功能 / 修复 / 改进 / 迁移，各一条（有才发）
- *   3. 最后一节 Assets：文件名与大小
+ *   3. 最后一节 Assets：**实际上传成功的那几份**，文件名 + 大小 + sha256
  *
- * 为什么不用合并转发：节点里同时带 uin 和 name，手机端拿 uin 去解析真昵称，
- * 想给节点起名就只能编造一个号。几条普通消息没这个问题——谁发的就是谁发的。
- *
- * 数据全来自 digest：标题、摘要、条目、计数；文件大小取附件表。
+ * 作者就是机器人自己：节点里同时带 uin 和 name，手机端会拿 uin 去解析真实昵称，
+ * 所以不靠节点名叫什么撑语义——分节标签写在正文第一行。桌面端读 name，也给它
+ * 一个分节标签，两边都不别扭。
  */
-export function buildReleaseMessages({ tag, version, publishedAt, previousTag, summary, items, assets }) {
+export function buildReleaseNodes({
+  tag,
+  version,
+  publishedAt,
+  previousTag,
+  summary,
+  items,
+  files,
+  senderName,
+  senderUin,
+}) {
+  const uin = Number(senderUin) || 0;
   const label = version ? version : tag;
+  const name = String(senderName ?? "HanaAgent").slice(0, 40);
   const list = Array.isArray(items) ? items : [];
-  const messages = [];
+  const nodes = [];
 
   // ---- 第一节：标题与摘要
   const meta = [];
@@ -154,13 +174,19 @@ export function buildReleaseMessages({ tag, version, publishedAt, previousTag, s
     if (n > 0) counts.push((KIND_LABEL[kind] ?? kind) + " " + n);
   }
   if (counts.length) overview.push("", counts.join(" · "));
-  messages.push(...packLines(overview));
+  if (overview.length) {
+    nodes.push({
+      name: label ? name + " " + label : name,
+      uin,
+      text: clampText(overview.join("\n"), NODE_TEXT_MAX),
+    });
+  }
 
-  // ---- 变更：一种类型一条
+  // ---- 变更：一种类型一节
   for (const kind of KIND_ORDER) {
     const group = list.filter((item) => item && item.kind === kind);
     if (!group.length) continue;
-    const lines = [(KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条"];
+    const lines = [];
     group.forEach((item, index) => {
       const title = pickZh(item.title);
       const itemBrief = pickZh(item.summary);
@@ -172,28 +198,36 @@ export function buildReleaseMessages({ tag, version, publishedAt, previousTag, s
         if (line) lines.push("· " + line);
       }
     });
-    messages.push(...packLines(lines));
+    nodes.push(
+      ...nodesFor({
+        name: KIND_LABEL[kind] ?? kind,
+        uin,
+        header: "【" + (KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条】",
+        lines,
+      }),
+    );
   }
 
-  // ---- 最后一节：Assets，扁平一列文件名 + 大小，与 Release 页面右下角一个意思
-  const rows = (Array.isArray(assets) ? assets : []).filter((asset) => asset && typeof asset.name === "string" && asset.name);
-  if (rows.length) {
-    const ordered = [...rows].sort((a, b) => {
-      const rank = (asset) => {
-        const suffix = describeAsset(asset.name, asset.size).suffix;
-        return INSTALLER_SUFFIXES.has(suffix) ? 0 : ARCHIVE_SUFFIXES.has(suffix) ? 1 : 2;
-      };
-      return rank(a) - rank(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  // ---- 最后一节：Assets。只列真实传上去的那几份，每条给名字、大小、sha256
+  const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
+  if (uploaded.length) {
+    const lines = [];
+    uploaded.forEach((file, index) => {
+      const size = formatSize(file.size);
+      lines.push(index + 1 + ". " + file.name + (size ? "（" + size + "）" : ""));
+      if (file.sha256) lines.push("sha256 " + file.sha256);
     });
-    const lines = ["Assets · " + ordered.length + " 个文件"];
-    for (const row of ordered) {
-      const size = formatSize(row.size);
-      lines.push("· " + row.name + (size ? "  " + size : ""));
-    }
-    messages.push(...packLines(lines));
+    nodes.push(
+      ...nodesFor({
+        name: "Assets",
+        uin,
+        header: "【Assets · " + uploaded.length + " 个文件】",
+        lines,
+      }),
+    );
   }
 
-  return messages.filter((text) => String(text).trim());
+  return nodes;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -450,15 +484,24 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     }
   }
 
+  /** 机器人自己的 uin 与昵称：合并转发的节点只能挂它。 */
+  let selfCache = null;
+  async function resolveSelf() {
+    if (selfCache && selfCache.uin > 0) return selfCache;
+    const probe = await probeService(sdk);
+    selfCache = { uin: Number(probe.uin) || 0, nickname: probe.nickname || "HanaAgent" };
+    return selfCache;
+  }
+
   /**
    * 在群里讲一遍新版。
    *
-   * 一条消息一节：标题与摘要、各类变更、最后一条 Assets 清单。逐条发而不是
-   * 合并转发——不用给节点编造作者，QQ 里就是机器人自己在说话。
+   * 一条合并转发，节点里全是纯文本：标题与摘要、各类变更、最后是 Assets 清单
+   * （只列真传上去的那几份，带 sha256）。作者就是机器人自己，不去编造昵称。
    *
-   * 两条之间留一点间隔：QQ 对短时间连发很敏感，连发容易被限流。
+   * 拿不到自己的 uin、或转发被拒时退成普通消息，不让这一轮悄无声息。
    */
-  async function announce({ version, group }) {
+  async function announce({ version, group, files }) {
     const detail = store.getVersion(version.tag);
     const digest = detail?.digest ?? {};
     const assets = Array.isArray(detail?.assets) && detail.assets.length > 0 ? detail.assets : version.assets ?? [];
@@ -467,34 +510,47 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       : Array.isArray(digest.items)
         ? digest.items
         : [];
+    const byName = new Map(assets.map((asset) => [asset.name, asset]));
+    const uploaded = (Array.isArray(files) ? files : []).map((name) => {
+      const asset = byName.get(name) ?? {};
+      return {
+        name,
+        size: Number.isFinite(asset.size) ? asset.size : null,
+        sha256: typeof asset.sha256 === "string" ? asset.sha256 : null,
+      };
+    });
 
-    const messages = buildReleaseMessages({
+    const self = await resolveSelf();
+    const nodes = buildReleaseNodes({
       tag: version.tag,
       version: typeof version.version === "string" ? version.version : null,
       publishedAt: digest.generatedAt ?? null,
       previousTag: detail?.previousTag ?? version.previousTag ?? null,
       summary: version.summary?.zh ?? digest.summary?.zh ?? "",
       items,
-      assets,
+      files: uploaded,
+      senderName: self.nickname,
+      senderUin: self.uin,
     });
-    if (!messages.length) return null;
+    if (!nodes.length) return null;
 
-    let sent = 0;
-    for (const text of messages) {
-      const result = await sendGroupText(sdk, group.id, text);
-      if (!result.ok) {
-        return {
-          ok: false,
-          code: result.code ?? "SEND_FAILED",
-          message: result.message ?? "群消息没发出去",
-          sent,
-          total: messages.length,
-        };
-      }
-      sent += 1;
-      if (sent < messages.length) await sleep(900);
+    if (self.uin > 0) {
+      const sent = await sendGroupForward(sdk, group.id, nodes);
+      if (sent.ok) return { ok: true, kind: "forward", resId: sent.resId ?? null, nodes: nodes.length };
+      warn("合并转发没发出去，退成普通消息：" + (sent.message ?? sent.code ?? "未知错误"));
     }
-    return { ok: true, kind: "text", messages: sent };
+
+    // 退路：逐条发正文。内容一样，只是没有那层卡片。
+    let done = 0;
+    for (const node of nodes) {
+      const result = await sendGroupText(sdk, group.id, node.text);
+      if (!result.ok) {
+        return { ok: false, code: result.code ?? "SEND_FAILED", message: result.message ?? "群消息没发出去", sent: done, total: nodes.length };
+      }
+      done += 1;
+      if (done < nodes.length) await sleep(900);
+    }
+    return { ok: true, kind: "text", messages: done };
   }
 
   /**
@@ -525,7 +581,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     // 4. 通知群：只在这次真的传上去东西时发。
     let announced = null;
     if (uploaded.length > 0) {
-      announced = await announce({ version, group });
+      announced = await announce({ version, group, files: uploaded.map((item) => item.name) });
       if (announced && announced.ok === false) warn("发版通知没发出去：" + (announced.message ?? ""));
     }
 

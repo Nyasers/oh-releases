@@ -648,14 +648,14 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
       label: "群里的话",
       layout: "stacked",
       hint:
-        "文件传完后机器人自己在群里发几条文字：版本与摘要、新功能 / 修复 / 改进 / 迁移各一条，" +
-        "最后一条是 Assets 清单。内容全来自 digest，不另外存配置。",
+        "文件传完后发一条合并转发，节点里全是纯文本：版本与摘要、新功能 / 修复 / 改进 / 迁移各一节，" +
+        "最后一节 Assets 列真传上去的几份（文件名、大小、sha256）。内容全来自 digest。",
       control: h(
         "div",
         { className: "or-set-muted" },
-        "开场：HanaAgent <版本>、发布于、上一版、摘要、各类条数",
+        "作者是机器人自己；分区靠正文里的分节标签，不靠节点昵称",
         h("br"),
-        "结尾：Assets · N 个文件（文件名与大小）",
+        "Assets：只列本次实际上传成功的文件",
       ),
     }),
   );
