@@ -100,20 +100,27 @@ export function formatSize(bytes) {
   return rounded + " " + units[unit];
 }
 
+/** ISO 时间 → unix 秒。合并转发的节点时间要的是秒，不是毫秒。 */
+function unixSeconds(iso) {
+  const ms = Date.parse(String(iso ?? ""));
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
 /**
  * 把一节内容装进一个或多个节点：超过字数上限就开新节点，标题带“（续）”。
  *
  * 宁可多一条节点，也不把一条内容切在半句话上。
  */
-function nodesFor({ name, uin, header, lines }) {
+function nodesFor({ name, uin, time, header, lines }) {
   const out = [];
   let buffer = [];
+  const stamp = time ? { time } : {};
   const continued = () => (header.includes("】") ? header.replace("】", "（续）】") : header + "（续）");
   let head = header;
   let used = head.length + 1;
   const flush = () => {
     if (!buffer.length) return;
-    out.push({ name, uin, text: head + "\n" + buffer.join("\n") });
+    out.push({ name, uin, ...stamp, text: head + "\n" + buffer.join("\n") });
     buffer = [];
     head = continued();
     used = head.length + 1;
@@ -139,6 +146,9 @@ function nodesFor({ name, uin, header, lines }) {
  * 作者就是机器人自己：每个节点的 name 都写它的昵称，不拿这个字段做表述。手机端会拿
  * uin 去解析真实昵称，桌面端读 name——两边显示的本来就是同一个名字。本节是什么，
  * 靠正文第一行的分节标签。
+ *
+ * 每个节点的时间都写成这一版的发布时间，而不是转发的发送时间：这张卡讲的是那一版
+ * 什么时候发的，不是我们什么时候补发的。
  */
 export function buildReleaseNodes({
   tag,
@@ -156,6 +166,9 @@ export function buildReleaseNodes({
   const name = String(senderName ?? "HanaAgent").slice(0, 40);
   const list = Array.isArray(items) ? items : [];
   const nodes = [];
+  // 节点的发送时间统一用这一版的发布时间。缺时间就不填，协议端会用自己的当前时间。
+  const stamp = unixSeconds(publishedAt);
+  const at = stamp ? { time: stamp } : {};
 
   // ---- 第一节：标题与摘要
   const meta = [];
@@ -178,6 +191,7 @@ export function buildReleaseNodes({
     nodes.push({
       name,
       uin,
+      ...at,
       text: clampText(overview.join("\n"), NODE_TEXT_MAX),
     });
   }
@@ -202,6 +216,7 @@ export function buildReleaseNodes({
       ...nodesFor({
         name,
         uin,
+        ...at,
         header: "【" + (KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条】",
         lines,
       }),
@@ -221,6 +236,7 @@ export function buildReleaseNodes({
       ...nodesFor({
         name,
         uin,
+        ...at,
         header: "【Assets · " + uploaded.length + " 个文件】",
         lines,
       }),
@@ -610,7 +626,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     //    成功的那几份不再重新吆喝一遍，免得群里出现同一版的两张卡。
     const announcedKey = "group_announced:" + version.tag;
     let announced = null;
-    if (uploaded.length > 0 && store.getState(announcedKey, null) !== "1") {
+    if (group.announce !== false && uploaded.length > 0 && store.getState(announcedKey, null) !== "1") {
       announced = await announce({ version, group, files: uploaded.map((item) => item.name) });
       if (announced && announced.ok) store.setState(announcedKey, "1");
       if (announced && announced.ok === false) warn("发版通知没发出去：" + (announced.message ?? ""));

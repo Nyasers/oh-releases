@@ -272,6 +272,8 @@ export async function sendGroupForward(sdk, groupId, nodes) {
     data: {
       name: String(node.name ?? "").slice(0, 40) || "HanaAgent",
       uin: Number(node.uin),
+      // 节点时间（unix 秒）：给了就按它显示，不给由协议端用当前时间。
+      ...(Number.isFinite(node.time) && node.time > 0 ? { time: node.time } : {}),
       content: [{ type: "text", data: { text: String(node.text ?? "") } }],
     },
   }));

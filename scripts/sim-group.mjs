@@ -421,6 +421,13 @@ async function main() {
     const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
     const first = forward?.payload?.params?.messages?.[0]?.data?.content?.[0]?.data?.text ?? "";
     check("开头是版本号", first.startsWith("HanaAgent 1.2.3"), first.split("\n")[0]);
+    const expected = Math.floor(Date.parse("2026-11-07T08:44:00.000Z") / 1000);
+    const nodes = forward?.payload?.params?.messages ?? [];
+    check(
+      "节点时间用这一版的发布时间",
+      nodes.length > 0 && nodes.every((node) => node.data.time === expected),
+      JSON.stringify(nodes.map((node) => node.data.time)),
+    );
     check("带发布日期", /发布于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(first), first);
     check("带上一版", first.includes("上一版 v1.2.2"), first);
     check("带各类计数", first.includes("新功能 2 · 修复 1"), first);
@@ -462,6 +469,20 @@ async function main() {
     }).pushVersion(VERSION, { source: "retry" });
     check("补传了 zip", out.uploaded.length === 1 && out.uploaded[0].includes(".zip"), JSON.stringify(out.uploaded));
     check("没有再发转发", !second.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+  });
+
+  await scenario("14. 关掉发送更新内容：只传文件", async ({ store }) => {
+    const sdk = makeSdk();
+    const pusher = createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe"], announce: false }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    });
+    const out = await pusher.pushVersion(VERSION, { source: "auto" });
+    check("文件照常传上去", out.uploaded.length === 1, JSON.stringify(out));
+    check("没有发转发", !sdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check("也没有退成普通消息", !sdk.calls.some((call) => call.payload.action === "send_group_msg"));
   });
 
   console.log("");

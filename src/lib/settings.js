@@ -57,10 +57,10 @@ export function defaultSettings(dataDir) {
     mirrorProbe: null,
     // 总连接数：所有下载任务加起来的并发连接上限。
     poolLimit: 8,
-    // 发版到 QQ 群：要传到哪个群、哪个文件夹、传哪几种后缀。
-    // id 为空表示没开这项功能，与 suffixes 是否为空一起决定“要不要传”。
-    // folder 为空就传群文件根目录。群里的文案不存配置：它整份来自 digest。
-    group: { id: "", name: "", folder: "", suffixes: [] },
+    // 发版到 QQ 群：要传到哪个群、哪个文件夹、传哪几种后缀，以及传完要不要
+    // 发一条更新内容（合并转发）。id 为空表示没开这项功能，与 suffixes 是否为空
+    // 一起决定“要不要传”。folder 为空就传群文件根目录。
+    group: { id: "", name: "", folder: "", suffixes: [], announce: true },
   };
 }
 
@@ -231,11 +231,18 @@ export function validateSettings(dataDir, input, base = defaultSettings(dataDir)
       if (!parsed.ok) return parsed;
       next.suffixes = parsed.value;
     }
+    if (input.group.announce !== undefined) {
+      if (typeof input.group.announce !== "boolean") {
+        return reject("group.announce", "发送更新内容必须是布尔值");
+      }
+      next.announce = input.group.announce;
+    }
     out.group = {
       id: typeof next.id === "string" ? next.id : "",
       name: typeof next.name === "string" ? next.name : "",
       folder: typeof next.folder === "string" ? next.folder : "",
       suffixes: Array.isArray(next.suffixes) ? next.suffixes : [],
+      announce: typeof next.announce === "boolean" ? next.announce : true,
     };
   }
 
@@ -342,6 +349,8 @@ export function readSettings(store, dataDir) {
       name: typeof group.name === "string" ? group.name.slice(0, 80) : "",
       folder: typeof group.folder === "string" ? group.folder.slice(0, 40) : "",
       suffixes,
+      // 没存过就默认开：发版不带说明反而奇怪。
+      announce: typeof group.announce === "boolean" ? group.announce : true,
     };
   }
   return out;

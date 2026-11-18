@@ -10,6 +10,7 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsStack,
+  Switch,
   Tabs,
   TextInput,
 } from "@hana/app-sdk/components";
@@ -524,13 +525,13 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
   for (const item of groups) {
     options.push({
       value: item.id,
-      label: (item.name || item.id) + "（" + item.id + (item.memberCount ? " · " + item.memberCount + " 人" : "") + "）",
+      label: (item.name || item.id) + " (" + item.id + (item.memberCount ? " · " + item.memberCount + " 人" : "") + ")",
     });
   }
   // 已选但不在列表里（换号、退群、列表还没拉回来）：补一条，否则控件显示空白，
   // 而库里其实存着一个群号，看起来像被重置了。
   if (currentId && !groups.some((item) => item.id === currentId)) {
-    options.push({ value: currentId, label: (group.name ? group.name + "（" : "") + currentId + (group.name ? "）" : "") });
+    options.push({ value: currentId, label: group.name ? group.name + " (" + currentId + ")" : currentId });
   }
 
   const statusNotice = (() => {
@@ -576,9 +577,9 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
       children:
         "登录账号 " +
         (service.service?.nickname || "（无名）") +
-        "（" +
+        " (" +
         (service.service?.uin ?? "?") +
-        "），能看到 " +
+        ")，能看到 " +
         (Array.isArray(service.groups) ? service.groups.length : 0) +
         " 个群。",
     });
@@ -645,18 +646,15 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
       onChange: (next) => onPatch({ suffixes: next }),
     }),
     h(SettingsRow, {
-      label: "群里的话",
-      layout: "stacked",
-      hint:
-        "文件传完后发一条合并转发，节点里全是纯文本：版本与摘要、新功能 / 修复 / 改进 / 迁移各一节，" +
-        "最后一节 Assets 列真传上去的几份（文件名、大小、sha256）。内容全来自 digest。",
-      control: h(
-        "div",
-        { className: "or-set-muted" },
-        "作者是机器人自己；分区靠正文里的分节标签，不靠节点昵称",
-        h("br"),
-        "Assets：只列本次实际上传成功的文件",
-      ),
+      label: "发送更新内容",
+      hint: group.announce
+        ? "文件传完后发一条合并转发：版本与摘要、新功能 / 修复 / 改进 / 迁移各一节，最后一节 Assets 列真传上去的几份（文件名、大小、sha256）。"
+        : "只传文件，不在群里发消息。",
+      control: h(Switch, {
+        checked: group.announce !== false,
+        onChange: (next) => onPatch({ announce: next }),
+        ariaLabel: "发送更新内容",
+      }),
     }),
   );
 }
@@ -680,7 +678,7 @@ export function SettingsPanel({ onSaved }) {
   const [mirror, setMirror] = React.useState("");
   const [mirrorProbe, setMirrorProbe] = React.useState(null);
   // 发到群：群号 / 群名 / 要传的后缀 / 附带那句话
-  const [group, setGroup] = React.useState({ id: "", name: "", folder: "", suffixes: [], message: "" });
+  const [group, setGroup] = React.useState({ id: "", name: "", folder: "", suffixes: [], announce: true });
   // HanaOneBot 的服务状态与群列表（直接拿后端探好的结果）
   const [groupService, setGroupService] = React.useState(null);
   const [groupRefreshing, setGroupRefreshing] = React.useState(false);
@@ -728,7 +726,7 @@ export function SettingsPanel({ onSaved }) {
         name: typeof saved.name === "string" ? saved.name : "",
         folder: typeof saved.folder === "string" ? saved.folder : "",
         suffixes: Array.isArray(saved.suffixes) ? saved.suffixes : [],
-        message: typeof saved.message === "string" ? saved.message : "",
+        announce: saved.announce !== false,
       });
     }
     // 服务状态只在带了这一块时覆盖：PUT 的响应不带它，不该把已有的探测结果抹掉。
