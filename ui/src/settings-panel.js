@@ -431,7 +431,6 @@ function AssetSuffixRow({ title, hintIdle, hintActive, emptyHint, choices, selec
 
   const row = (item) => {
     const checked = set.has(item.suffix);
-    const group = assetGroupOf(item.suffix);
     const shownName =
       item.present === false || !item.name ? "." + item.suffix : stripVersion(item.name, tag);
     const extras = [
@@ -458,7 +457,7 @@ function AssetSuffixRow({ title, hintIdle, hintActive, emptyHint, choices, selec
       h(
         "span",
         { className: "or-assetlist__meta" },
-        extras.length ? extras.join(" · ") : group === "archive" ? "解压后使用" : "",
+        extras.length ? extras.join(" · ") : "",
       ),
       h("span", { className: "or-assetlist__size" }, item.size ? formatBytes(item.size) : ""),
     );
@@ -666,7 +665,7 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
       title: "传到群的安装包",
       hintIdle: "不会自动传任何文件。",
       hintActive: "每发现一个新版本，这类文件下好之后就传到群里。",
-      emptyHint: "还没有可选的安装包：先跑一次检查，等最新版本的附件清单入库后，这里会按后缀列出条目。",
+      emptyHint: "先去上面「自动下载安装包」里勾几项：能传的就是那份清单。",
       choices,
       selected: group.suffixes,
       onChange: (next) => onPatch({ suffixes: next }),
@@ -1050,6 +1049,9 @@ export function SettingsPanel({ onSaved }) {
             onChange: (next) => {
               setAutoDownloadSuffixes(next);
               saveNow({ autoDownloadSuffixes: next });
+              // 上面取消的自动下载，发到群那边也一并取消：没下载的文件传不上去。
+              const kept = (group.suffixes ?? []).filter((suffix) => next.includes(suffix));
+              if (kept.length !== (group.suffixes ?? []).length) patchGroup({ suffixes: kept });
             },
           }),
         ),
@@ -1121,7 +1123,13 @@ export function SettingsPanel({ onSaved }) {
         h(GroupSection, {
           group,
           service: groupService,
-          choices: assetChoices,
+          // 传群能选的就是自动下载那份清单：没下到本地的文件传不上去。
+          choices: {
+            tag: assetChoices?.tag ?? null,
+            items: (Array.isArray(assetChoices?.items) ? assetChoices.items : []).filter((item) =>
+              autoDownloadSuffixes.includes(item.suffix),
+            ),
+          },
           onPatch: patchGroup,
           onRefresh: refreshGroups,
           refreshing: groupRefreshing,
