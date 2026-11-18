@@ -498,6 +498,8 @@ function AssetRow({ tag, asset, progress, onDownload, downloading, upload, onUpl
    * 只管“这份文件在群里的状态”，与下载状态无关：一份文件可以已经下好、
    * 但没有传群，也可能没下载却已经在传（发群会自己先把文件弄下来）。
    * 所以它是独立的一颗，不跟下载挤在同一个位置。
+   *
+   * 传成功的什么都不显示：正常状态下这一列不占位置，只有真出了问题才说话。
    */
   const uploadState = upload?.state ?? null;
   const uploadPercent =
@@ -516,12 +518,6 @@ function AssetRow({ tag, asset, progress, onDownload, downloading, upload, onUpl
             : "传群中" + (uploadPercent === null ? "" : " " + uploadPercent + "%"),
       },
       h(ProgressRing, { ratio: uploadPercent === null ? null : uploadPercent / 100 }),
-    );
-  } else if (uploadState === "done") {
-    uploadAction = h(
-      "span",
-      { className: "or-pill or-pill--done", title: "群文件里已经有这一份" },
-      "已传群",
     );
   } else if (uploadState === "failed") {
     uploadAction = h(
