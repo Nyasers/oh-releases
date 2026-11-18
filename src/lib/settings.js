@@ -29,6 +29,17 @@ export const INTERVAL_PRESETS = [1800, 3600, 21600, 86400];
 export const DEFAULT_INTERVAL_SEC = 21600;
 
 /**
+ * 发版到群时默认发的那句话。
+ *
+ * 占位符：{version} 版本号（没有时用 tag）、{tag}、{files} 文件名列表、
+ * {summary} 这一版的中文摘要。留空表示只传文件、不发文字。
+ */
+export const DEFAULT_GROUP_MESSAGE = "HanaAgent {version} 已发布，安装包已传到群文件：\n{files}";
+
+/** 提示文字的长度上限：QQ 单条消息装得下更多，但一段话太长就没人读了。 */
+export const GROUP_MESSAGE_MAX = 600;
+
+/**
  * 默认落点：App 自己的数据目录下的 downloads。
  *
  * 用 dataDir 而不是用户主目录：这是宿主分配给 App 的目录，一定存在、一定可写，
@@ -57,7 +68,38 @@ export function defaultSettings(dataDir) {
     mirrorProbe: null,
     // 总连接数：所有下载任务加起来的并发连接上限。
     poolLimit: 8,
+    // 发版到 QQ 群：要传到哪个群、传哪几种后缀、附一句什么话。
+    // id 为空表示没开这项功能，与 suffixes 是否为空一起决定“要不要传”。
+    group: { id: "", name: "", suffixes: [], message: DEFAULT_GROUP_MESSAGE },
   };
+}
+
+/**
+ * 归一化一份后缀列表。
+ *
+ * 容忍带点、带大写、前后有空白：用户从文件名里拷一段进来不该报错。
+ * 两个地方用同一套规则（自动下载、发到群），所以抽出来，不各写一份。
+ */
+function normalizeSuffixList(input, field, maxItems) {
+  if (!Array.isArray(input)) {
+    return reject(field, "后缀列表必须是数组");
+  }
+  const suffixes = [];
+  for (const item of input) {
+    if (typeof item !== "string") {
+      return reject(field, "后缀列表必须是字符串数组");
+    }
+    const suffix = item.trim().replace(/^\.+/, "").toLowerCase();
+    if (!suffix) continue;
+    if (!/^[a-z0-9]+$/.test(suffix)) {
+      return reject(field, "后缀只能包含字母与数字，收到 " + JSON.stringify(item));
+    }
+    if (!suffixes.includes(suffix)) suffixes.push(suffix);
+  }
+  if (suffixes.length > maxItems) {
+    return reject(field, "最多同时勾选 " + maxItems + " 种后缀");
+  }
+  return { ok: true, value: suffixes };
 }
 
 /** 一个结构化的拒绝：路由层据此返回 400，而不是把异常抛给宿主。 */
@@ -126,26 +168,9 @@ export function validateSettings(dataDir, input, base = defaultSettings(dataDir)
   }
 
   if (input.autoDownloadSuffixes !== undefined) {
-    if (!Array.isArray(input.autoDownloadSuffixes)) {
-      return reject("autoDownloadSuffixes", "自动下载的列表必须是后缀数组");
-    }
-    const suffixes = [];
-    for (const item of input.autoDownloadSuffixes) {
-      if (typeof item !== "string") {
-        return reject("autoDownloadSuffixes", "自动下载的列表必须是后缀数组");
-      }
-      // 容忍带点、带大写、前后有空白：用户从文件名里拷一段进来不该报错。
-      const suffix = item.trim().replace(/^\.+/, "").toLowerCase();
-      if (!suffix) continue;
-      if (!/^[a-z0-9]+$/.test(suffix)) {
-        return reject("autoDownloadSuffixes", "后缀只能包含字母与数字，收到 " + JSON.stringify(item));
-      }
-      if (!suffixes.includes(suffix)) suffixes.push(suffix);
-    }
-    if (suffixes.length > 32) {
-      return reject("autoDownloadSuffixes", "自动下载最多同时勾选 32 种后缀");
-    }
-    out.autoDownloadSuffixes = suffixes;
+    const parsed = normalizeSuffixList(input.autoDownloadSuffixes, "autoDownloadSuffixes", 32);
+    if (!parsed.ok) return parsed;
+    out.autoDownloadSuffixes = parsed.value;
   }
 
   if (input.autoDownload !== undefined) {
@@ -187,6 +212,41 @@ export function validateSettings(dataDir, input, base = defaultSettings(dataDir)
           checkedAt: Number.isFinite(probe.checkedAt) ? probe.checkedAt : null,
         }
       : null;
+  }
+
+  if (input.group !== undefined) {
+    if (!isPlainObject(input.group)) return reject("group", "群设置必须是一个对象");
+    const next = { ...(isPlainObject(out.group) ? out.group : {}) };
+    if (input.group.id !== undefined) {
+      const raw = String(input.group.id ?? "").replace(/\s+/g, "");
+      if (raw && !/^\d{5,12}$/.test(raw)) {
+        return reject("group.id", "群号必须是 5 到 12 位数字，收到 " + JSON.stringify(input.group.id));
+      }
+      next.id = raw;
+    }
+    if (input.group.name !== undefined) {
+      next.name = typeof input.group.name === "string" ? input.group.name.trim().slice(0, 80) : "";
+    }
+    if (input.group.suffixes !== undefined) {
+      const parsed = normalizeSuffixList(input.group.suffixes, "group.suffixes", 32);
+      if (!parsed.ok) return parsed;
+      next.suffixes = parsed.value;
+    }
+    if (input.group.message !== undefined) {
+      if (typeof input.group.message !== "string") {
+        return reject("group.message", "附带文字必须是字符串");
+      }
+      if (input.group.message.length > GROUP_MESSAGE_MAX) {
+        return reject("group.message", "附带文字最多 " + GROUP_MESSAGE_MAX + " 字");
+      }
+      next.message = input.group.message;
+    }
+    out.group = {
+      id: typeof next.id === "string" ? next.id : "",
+      name: typeof next.name === "string" ? next.name : "",
+      suffixes: Array.isArray(next.suffixes) ? next.suffixes : [],
+      message: typeof next.message === "string" ? next.message : DEFAULT_GROUP_MESSAGE,
+    };
   }
 
   return { ok: true, value: out };
@@ -275,7 +335,38 @@ export function readSettings(store, dataDir) {
       checkedAt: Number.isFinite(probe.checkedAt) ? probe.checkedAt : null,
     };
   }
+  if (isPlainObject(parsed.group)) {
+    const group = parsed.group;
+    const id = typeof group.id === "string" ? group.id.replace(/\s+/g, "") : String(group.id ?? "");
+    const suffixes = [];
+    if (Array.isArray(group.suffixes)) {
+      for (const item of group.suffixes) {
+        if (typeof item !== "string") continue;
+        const suffix = item.trim().replace(/^\.+/, "").toLowerCase();
+        if (suffix && /^[a-z0-9]+$/.test(suffix) && !suffixes.includes(suffix)) suffixes.push(suffix);
+      }
+    }
+    out.group = {
+      // 群号坏掉就当没配：拿一串乱七八糟的号码去发消息只会得到一个失败。
+      id: /^\d{5,12}$/.test(id) ? id : "",
+      name: typeof group.name === "string" ? group.name.slice(0, 80) : "",
+      suffixes,
+      message: typeof group.message === "string" ? group.message : DEFAULT_GROUP_MESSAGE,
+    };
+  }
   return out;
+}
+
+/** 发到群这项功能到底开没开：既要有群号，也要勾了至少一种安装包。 */
+export function groupUploadEnabled(settings) {
+  const group = settings && typeof settings === "object" ? settings.group : null;
+  return Boolean(
+    group &&
+      typeof group.id === "string" &&
+      /^\d{5,12}$/.test(group.id) &&
+      Array.isArray(group.suffixes) &&
+      group.suffixes.length > 0,
+  );
 }
 
 /** 写回一份已经校验过的设置。 */

@@ -63,6 +63,20 @@ CREATE TABLE IF NOT EXISTS assets (
   sha256    TEXT,
   PRIMARY KEY (tag, name)
 );
+CREATE TABLE IF NOT EXISTS group_uploads (
+  tag        TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  group_id   TEXT NOT NULL,
+  state      TEXT NOT NULL,
+  job_id     TEXT,
+  file_id    TEXT,
+  sent       INTEGER,
+  total      INTEGER,
+  error      TEXT,
+  attempts   INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tag, name)
+);
 CREATE TABLE IF NOT EXISTS state (
   key   TEXT PRIMARY KEY,
   value TEXT
@@ -117,6 +131,23 @@ function summarize(row) {
   }
   out.itemCount = Array.isArray(digest.items) ? digest.items.length : 0;
   return out;
+}
+
+/** 群上传行的对外形状：列名改成驼峰，脏值一律给合理的缺省。 */
+function mapGroupUpload(row) {
+  return {
+    tag: row.tag,
+    name: row.name,
+    groupId: row.group_id,
+    state: row.state,
+    jobId: row.job_id,
+    fileId: row.file_id,
+    sent: row.sent ?? null,
+    total: row.total ?? null,
+    error: row.error,
+    attempts: Number(row.attempts) || 0,
+    updatedAt: row.updated_at,
+  };
 }
 
 /**
@@ -183,6 +214,24 @@ export function openStore(dataDir) {
     `),
     deleteState: db.prepare("DELETE FROM state WHERE key = ?"),
     allState: db.prepare("SELECT key, value FROM state ORDER BY key"),
+
+    upsertGroupUpload: db.prepare(`
+      INSERT INTO group_uploads (tag, name, group_id, state, job_id, file_id, sent, total, error, attempts, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tag, name) DO UPDATE SET
+        group_id   = excluded.group_id,
+        state      = excluded.state,
+        job_id     = excluded.job_id,
+        file_id    = excluded.file_id,
+        sent       = excluded.sent,
+        total      = excluded.total,
+        error      = excluded.error,
+        attempts   = excluded.attempts,
+        updated_at = excluded.updated_at
+    `),
+    getGroupUpload: db.prepare("SELECT * FROM group_uploads WHERE tag = ? AND name = ?"),
+    listGroupUploadsForTag: db.prepare("SELECT * FROM group_uploads WHERE tag = ? ORDER BY name"),
+    listGroupUploads: db.prepare("SELECT * FROM group_uploads ORDER BY updated_at DESC LIMIT ?"),
   };
 
   /** 一个版本名下的全部行一起提交：版本体与附件不能一半在、一半不在。 */
@@ -397,6 +446,57 @@ export function openStore(dataDir) {
         size: a.size ?? null,
         sha256: a.sha256 ?? null,
       }));
+    },
+
+    /**
+     * 写一行发群记录。
+     *
+     * 一个 (tag, 文件名) 只有一行：同一份文件传第二次是重传，不是新记录。
+     * attempts 由调用方传进来，这里不自己加：重试是业务语义，存储层只负责存。
+     */
+    saveGroupUpload({
+      tag,
+      name,
+      groupId,
+      state,
+      jobId = null,
+      fileId = null,
+      sent = null,
+      total = null,
+      error = null,
+      attempts = 0,
+      updatedAt = Date.now(),
+    }) {
+      if (typeof tag !== "string" || !tag) throw new Error("saveGroupUpload 需要 tag");
+      if (typeof name !== "string" || !name) throw new Error("saveGroupUpload 需要 name");
+      stmt.upsertGroupUpload.run(
+        tag,
+        name,
+        String(groupId ?? ""),
+        String(state ?? "pending"),
+        jobId === undefined ? null : jobId,
+        fileId === undefined ? null : fileId,
+        Number.isFinite(sent) ? sent : null,
+        Number.isFinite(total) ? total : null,
+        error === undefined ? null : error,
+        Number.isFinite(attempts) ? attempts : 0,
+        Number.isFinite(updatedAt) ? updatedAt : Date.now(),
+      );
+      return this.getGroupUpload(tag, name);
+    },
+
+    getGroupUpload(tag, name) {
+      const row = stmt.getGroupUpload.get(tag, name);
+      return row ? mapGroupUpload(row) : null;
+    },
+
+    listGroupUploadsForTag(tag) {
+      return stmt.listGroupUploadsForTag.all(tag).map(mapGroupUpload);
+    },
+
+    listGroupUploads(limit = 50) {
+      const safe = Math.max(1, Math.floor(Number(limit) || 50));
+      return stmt.listGroupUploads.all(safe).map(mapGroupUpload);
     },
 
     /** 状态一律存 TEXT：布尔记 "0"/"1"，数字记十进制串。 */

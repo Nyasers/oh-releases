@@ -1,6 +1,6 @@
 {
   "name": "oh-releases",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "MPL-2.0",
   "author": "Nyasers",
@@ -16,6 +16,7 @@
     "check": "node scripts/check-type.mjs && node scripts/build-app.mjs",
     "test:backfill": "node scripts/sim-backfill.mjs",
     "test:download": "node scripts/sim-download.mjs",
+    "test:group": "node scripts/sim-group.mjs",
     "pack": "node scripts/pack.mjs",
     "install:local": "node scripts/install-local.mjs"
   },

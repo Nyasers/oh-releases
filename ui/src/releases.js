@@ -446,8 +446,8 @@ function ItemEntry({ item, index }) {
   );
 }
 
-/** 附件行：文件名、大小、下载按钮、进度。 */
-function AssetRow({ tag, asset, progress, onDownload, downloading }) {
+/** 附件行：文件名、大小、下载按钮、进度；开了发群时还多一颗“传群”。 */
+function AssetRow({ tag, asset, progress, onDownload, downloading, upload, onUpload, groupEnabled }) {
   const size = formatBytes(asset.size);
   const state = progress?.state ?? null;
   const percent = progress ? percentOf(progress.done, progress.total ?? asset.size) : null;
@@ -492,6 +492,60 @@ function AssetRow({ tag, asset, progress, onDownload, downloading }) {
     );
   }
 
+  /**
+   * 发群那颗丸子。
+   *
+   * 只管“这份文件在群里的状态”，与下载状态无关：一份文件可以已经下好、
+   * 但没有传群，也可能没下载却已经在传（发群会自己先把文件弄下来）。
+   * 所以它是独立的一颗，不跟下载挤在同一个位置。
+   */
+  const uploadState = upload?.state ?? null;
+  const uploadPercent =
+    upload && Number.isFinite(upload.total) && upload.total > 0 && Number.isFinite(upload.sent)
+      ? Math.round((upload.sent / upload.total) * 100)
+      : null;
+  let uploadAction = null;
+  if (uploadState === "preparing" || uploadState === "uploading") {
+    uploadAction = h(
+      "span",
+      {
+        className: "or-pill or-pill--busy",
+        title:
+          uploadState === "preparing"
+            ? "正在准备传到群"
+            : "传群中" + (uploadPercent === null ? "" : " " + uploadPercent + "%"),
+      },
+      h(ProgressRing, { ratio: uploadPercent === null ? null : uploadPercent / 100 }),
+    );
+  } else if (uploadState === "done") {
+    uploadAction = h(
+      "span",
+      { className: "or-pill or-pill--done", title: "群文件里已经有这一份" },
+      "已传群",
+    );
+  } else if (uploadState === "failed") {
+    uploadAction = h(
+      Tooltip,
+      { content: upload?.error ?? "传到群失败" },
+      h(
+        "button",
+        { type: "button", className: "or-pill or-pill--failed", onClick: () => onUpload(tag, asset) },
+        "重传",
+      ),
+    );
+  } else if (groupEnabled && (isInstaller(asset) || isArchive(asset))) {
+    uploadAction = h(
+      "button",
+      {
+        type: "button",
+        className: "or-pill or-pill--idle",
+        onClick: () => onUpload(tag, asset),
+        title: "传到群文件（没下过会先下载）",
+      },
+      "传群",
+    );
+  }
+
   return h(
     "li",
     { className: "or-asset" },
@@ -507,6 +561,7 @@ function AssetRow({ tag, asset, progress, onDownload, downloading }) {
         "div",
         { className: "or-asset__trailing" },
         size ? h("span", { className: "or-asset__size" }, size) : null,
+        uploadAction ? h("span", { className: "or-asset__slot" }, uploadAction) : null,
         h("span", { className: "or-asset__slot" }, action),
       ),
     ),
@@ -1124,6 +1179,85 @@ function ReleasesCard() {
     [loadState],
   );
 
+  /**
+   * 把一帧发群进度写进缓存里的详情。
+   *
+   * 后端每 2 秒推一次，重拉整份详情（含 digest、变更条目、附件清单）只为换
+   * 一行状态太奢侈。这里只改 groupUploads 那一列。
+   */
+  const applyUploadEvent = React.useCallback((payload) => {
+    const tag = payload?.tag;
+    const name = payload?.name;
+    const state = payload?.state;
+    if (!tag || !name || !state) return;
+    const detail = detailsRef.current[tag];
+    if (!detail) return;
+    const rows = Array.isArray(detail.groupUploads) ? detail.groupUploads.slice() : [];
+    const at = rows.findIndex((row) => row && row.name === name);
+    const prev = at >= 0 ? rows[at] : { tag, name, groupId: null, attempts: 0 };
+    const next = {
+      ...prev,
+      state,
+      sent: Number.isFinite(payload.sent) ? payload.sent : prev.sent ?? null,
+      total: Number.isFinite(payload.total) ? payload.total : prev.total ?? null,
+      fileId: typeof payload.fileId === "string" ? payload.fileId : prev.fileId ?? null,
+      error: typeof payload.error === "string" ? payload.error : null,
+      updatedAt: Date.now(),
+    };
+    if (at >= 0) rows[at] = next;
+    else rows.push(next);
+    detailsRef.current = { ...detailsRef.current, [tag]: { ...detail, groupUploads: rows } };
+    setDetails(detailsRef.current);
+  }, []);
+
+  /** 一次把整张发群状态表盖到缓存里（轮询路径用）。 */
+  const applyUploadRows = React.useCallback((tag, rows) => {
+    if (!tag || !Array.isArray(rows)) return;
+    const detail = detailsRef.current[tag];
+    if (!detail) return;
+    detailsRef.current = { ...detailsRef.current, [tag]: { ...detail, groupUploads: rows } };
+    setDetails(detailsRef.current);
+  }, []);
+
+  /**
+   * 上传期间自己轮询状态表。
+   *
+   * 事件通道要 app/events.emit 授权，本 App 没声明它（见 README 的“未读提醒”一节），
+   * 所以进度不能只靠事件：只要有任务在跑，就每 2.5 秒拉一小张表。传完自动停。
+   */
+  React.useEffect(() => {
+    if (!currentTag || !currentDetail) return undefined;
+    const rows = Array.isArray(currentDetail.groupUploads) ? currentDetail.groupUploads : [];
+    const busy = rows.some(
+      (row) => row && (row.state === "preparing" || row.state === "uploading"),
+    );
+    if (!busy) return undefined;
+    const timer = setInterval(() => {
+      api("group/uploads?tag=" + encodeURIComponent(currentTag))
+        .then((payload) => applyUploadRows(currentTag, payload?.items))
+        .catch(() => {
+          // 拉不到就先不更新：下一拍再试，不把状态判死。
+        });
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [currentTag, currentDetail, applyUploadRows]);
+
+  /** 手上传一份。传多少、传多久都在后台，这里只负责把意图发出去。 */
+  const onUpload = React.useCallback(
+    async (tag, asset) => {
+      setNotice(null);
+      try {
+        await postJson("group/upload", { tag, name: asset.name });
+        setNotice("已开始把 " + asset.name + " 传到群，传完会在群里说一声。");
+        // 先本地标一步，不然按钮会停在“传群”上一两秒才变。
+        applyUploadEvent({ tag, name: asset.name, state: "preparing" });
+      } catch (err) {
+        setNotice("传群失败：" + err.message, "warn");
+      }
+    },
+    [applyUploadEvent],
+  );
+
   /** 下载所有可安装的程序：只拿安装包，不含压缩包与清单。 */
   const onDownloadAll = React.useCallback(async () => {
     const assets = (currentDetail?.assets ?? []).filter(
@@ -1176,6 +1310,8 @@ function ReleasesCard() {
         .catch(() => {});
     });
     subscribe("oh-releases:download", () => loadState());
+    // 发群进度只改附件行的状态，不重拉详情：后端每 2 秒推一次，整份重拉太奢侈。
+    subscribe("oh-releases:group-upload", (payload) => applyUploadEvent(payload));
     subscribe("oh-releases:release", () => {
       loadState();
       loadPage()
@@ -1192,7 +1328,7 @@ function ReleasesCard() {
         }
       }
     };
-  }, [loadState, loadPage, mergeList]);
+  }, [loadState, loadPage, mergeList, applyUploadEvent]);
 
   /**
    * 当前版本换了、手头却没有它的详情时去取。
@@ -1452,6 +1588,13 @@ function ReleasesCard() {
     if (record && typeof record.key === "string") assetProgress[record.key] = record;
   }
 
+  /** 这个版本各份文件的发群状态，按文件名索引。 */
+  const uploadsByName = {};
+  for (const row of Array.isArray(currentDetail?.groupUploads) ? currentDetail.groupUploads : []) {
+    if (row && typeof row.name === "string") uploadsByName[row.name] = row;
+  }
+  const groupEnabled = appState?.settings?.groupEnabled === true;
+
   /**
    * 资产区：安装包 / 压缩包 / 清单与校验，三组平行。
    *
@@ -1487,6 +1630,9 @@ function ReleasesCard() {
                   progress: assetProgress[currentTag + "/" + asset.name] ?? null,
                   onDownload,
                   downloading: Boolean(downloading[currentTag + "/" + asset.name]),
+                  upload: uploadsByName[asset.name] ?? null,
+                  onUpload,
+                  groupEnabled,
                 }),
               ),
             ),

@@ -35,6 +35,8 @@ import {
   setPoolLimit,
 } from "./lib/download-service.js";
 import { createJobs, downloadKey } from "./lib/jobs.js";
+import { createGroupPusher } from "./lib/group-push.js";
+import { listGroups, probeService } from "./lib/group.js";
 import { ensureAssets, notificationFor, pollOnce, readAssetsKnown } from "./lib/poll.js";
 import {
   MIN_INTERVAL_SEC,
@@ -42,6 +44,7 @@ import {
   DEFAULT_INTERVAL_SEC,
   INTERVAL_PRESETS,
   STATE_SETTINGS,
+  groupUploadEnabled,
   readSettings,
   resolveDownloadDir,
   defaultDownloadDir,
@@ -524,6 +527,80 @@ export default defineApp(async (sdk) => {
   }
 
   /**
+   * 把一份安装包弄到本地，给发群用。
+   *
+   * 不另开一条下载链：能复用账簿里已完成的记录就直接用，否则走同一套下载队列
+   * （镜像、断点续传、sha256 校验都在那里面）。已经在下方时就等它，不排斥。
+   *
+   * 不在 App 主进程里摸文件：它可以被配置到 dataDir 以外的盘符，而主进程的
+   * 文件权限只到 dataDir。能不能读写由跑在 local-machine 里的下载器与协议端说
+   * 了算，这里只传路径。
+   */
+  async function ensureLocalFile({ tag, name }) {
+    const key = downloadKey(tag, name);
+    const findCompleted = () =>
+      jobs.listDownloads().find((row) => row.key === key && row.state === "completed" && row.path) ?? null;
+
+    const cached = findCompleted();
+    if (cached) return { ok: true, path: cached.path, verified: cached.verified === true };
+
+    const started = await startDownloadJob({ tag, name, source: "group" });
+    if (!started.ok) return { ok: false, message: started.message ?? "下载没能开始" };
+    if (started.done) {
+      const result = await started.done;
+      if (!result || !result.ok) return { ok: false, message: result?.error ?? "下载失败" };
+      return { ok: true, path: result.path, verified: result.verified === true };
+    }
+
+    // 已经有一份在下：等它走到终态。下载本身有重试链，这里只负责等。
+    const deadline = Date.now() + 30 * 60 * 1000;
+    for (;;) {
+      if (Date.now() > deadline) return { ok: false, message: "等本地下载超时" };
+      const row = jobs.listDownloads().find((item) => item.key === key) ?? null;
+      if (row && row.state === "completed" && row.path) {
+        return { ok: true, path: row.path, verified: row.verified === true };
+      }
+      if (row && row.state === "failed") return { ok: false, message: row.error?.message ?? "下载失败" };
+      if (!row) return { ok: false, message: "这份文件没有在下载，也没有落盘记录" };
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+
+  /** 发版到群的编排器。依赖全部从上面注入，离线测试时能换成假的。 */
+  const groupPush = createGroupPusher({
+    sdk,
+    store,
+    getSettings: currentSettings,
+    ensureLocalFile,
+    onEvent: (type, payload) => emitEvent(type, payload),
+    log: logWarn,
+  });
+
+  /** 群列表缓存：它一天也不变一次，而设置页每打开一次就问一遍。 */
+  let groupListCache = { at: 0, value: null };
+
+  /** 读服务状态与群列表。force 为真时绕过缓存。 */
+  async function groupSnapshot({ force = false } = {}) {
+    const service = await probeService(sdk);
+    let groups = null;
+    let groupsError = null;
+    if (service.reachable && service.online) {
+      if (!force && groupListCache.value && Date.now() - groupListCache.at < 60000) {
+        groups = groupListCache.value;
+      } else {
+        const listed = await listGroups(sdk);
+        if (listed.ok) {
+          groups = listed.groups;
+          groupListCache = { at: Date.now(), value: groups };
+        } else {
+          groupsError = { code: listed.code ?? "GROUP_LIST_FAILED", message: listed.message ?? "拿不到群列表" };
+        }
+      }
+    }
+    return { service, groups, groupsError, settings: currentSettings().group };
+  }
+
+  /**
    * 自动下载：新版本入库后，把用户勾过的附件逐份排队下载。
    *
    * 排队而不是丢弃——一次检查可能带来多个新版本、一个版本也可能勾了好几份，
@@ -698,6 +775,18 @@ export default defineApp(async (sdk) => {
       });
       if (currentSettings().autoDownloadSuffixes.length > 0) {
         await autoDownload(version);
+      }
+      // 发到群放在自动下载之后：它要的本地文件正是那一步下的，顺手复用。
+      // 失败不响这一轮检查：版本已经入库了，群那边的事下一轮或手动重试都行。
+      if (groupUploadEnabled(currentSettings())) {
+        try {
+          const pushed = await groupPush.pushVersion(version, { source: "auto" });
+          if (pushed && pushed.ok === false && pushed.code !== "GROUP_DISABLED") {
+            logWarn("oh-releases 发到群没完成：" + JSON.stringify(pushed.failed ?? pushed.code));
+          }
+        } catch (error) {
+          logWarn("oh-releases 发到群失败：" + messageOf(error));
+        }
       }
     }
 
@@ -1016,6 +1105,58 @@ export default defineApp(async (sdk) => {
     },
   });
 
+  await registerTool({
+    name: "upload_release_to_group",
+    description:
+      "把某个版本的安装包传到已配置的 QQ 群（经 HanaOneBot 服务）。上传在后台跑，立即返回；进度可用 oh-releases 卡片看。",
+    parameters: {
+      type: "object",
+      properties: {
+        tag: { type: "string", description: "版本 tag，例如 v1.5.118-beta。" },
+        name: {
+          type: "string",
+          description: "只传这一份附件的文件名；不传则传这个版本里勾选的全部安装包。",
+        },
+      },
+      required: ["tag"],
+      additionalProperties: false,
+    },
+    async execute(args) {
+      const input = args && typeof args === "object" ? args : {};
+      const tag = typeof input.tag === "string" ? input.tag.trim() : "";
+      const name = typeof input.name === "string" ? input.name.trim() : "";
+      const settings = currentSettings();
+      if (!groupUploadEnabled(settings)) {
+        return { ok: false, error: { code: "GROUP_DISABLED", message: "还没有选群，或者一份安装包都没勾" } };
+      }
+      const version = tag ? store.getVersion(tag) : null;
+      if (!version) {
+        return { ok: false, error: { code: "VERSION_NOT_FOUND", message: "库里没有版本 " + (tag || "(空)") } };
+      }
+      if (name) {
+        if (!version.assets.some((asset) => asset.name === name)) {
+          return { ok: false, error: { code: "ASSET_NOT_FOUND", message: "这一版没有附件 " + name } };
+        }
+        void groupPush
+          .pushAsset(tag, name, { source: "tool" })
+          .catch((error) => logWarn("oh-releases 工具发文件失败：" + messageOf(error)));
+        return { ok: true, started: true, tag, name, groupId: settings.group.id };
+      }
+      void groupPush
+        .pushVersion(
+          {
+            tag,
+            version: version.digest?.version ?? null,
+            summary: version.digest?.summary ?? null,
+            assets: version.assets,
+          },
+          { source: "tool" },
+        )
+        .catch((error) => logWarn("oh-releases 工具发版本失败：" + messageOf(error)));
+      return { ok: true, started: true, tag, groupId: settings.group.id };
+    },
+  });
+
   // ------------------------------------------------------------ 后端路由
 
   const routeApp = (app) => {
@@ -1084,6 +1225,8 @@ export default defineApp(async (sdk) => {
           items: Array.isArray(digest.items) ? digest.items : [],
           assets,
           assetsLoaded,
+          // 这个版本各份文件发群发到哪一步了。页面据此在附件行上显状态。
+          groupUploads: store.listGroupUploadsForTag(tag),
           ...(assetsError ? { assetsError } : {}),
         });
       }),
@@ -1180,6 +1323,8 @@ export default defineApp(async (sdk) => {
             downloadDir: settings.downloadDir,
             mirror: settings.mirror,
             mirrorProbe: settings.mirrorProbe,
+            group: settings.group,
+            groupEnabled: groupUploadEnabled(settings),
           },
           downloadPath: downloadsDir(),
           platform: process.platform,
@@ -1262,6 +1407,8 @@ export default defineApp(async (sdk) => {
           defaultDownloadDir: defaultDownloadDir(dataDir),
           // 自动下载的可选项：拿库里最新一版的附件清单当模板。
           assetChoices: await assetChoicesForLatest(),
+          // 发群这一块要的服务状态与群列表。设置页打开就要，否则用户选不了群。
+          groupService: await groupSnapshot(),
           schedule,
           // 设置视图据此提示"定时轮询还没建起来"：间隔存好了但计划不存在时，
           // 光看 settings 是看不出来的。被挂起的计划也算没在跑：enabled 为真
@@ -1411,6 +1558,84 @@ export default defineApp(async (sdk) => {
           const status = /不能|状态/.test(message) ? 409 : 502;
           return fail(c, status, "DOWNLOAD_ACTION_FAILED", message);
         }
+      }),
+    );
+
+    /**
+     * 发群这一块的状态：HanaOneBot 在不在、QQ 登录没登录、群列表、当前设置。
+     *
+     * 设置页和版本详情都读它。没装 HanaOneBot 时 reachable 为假，页面据此说
+     * “先去装一个”，而不是把一次失败的服务调用当网络错。
+     */
+    app.get(
+      "/group",
+      route(async (c) => {
+        const force = c.req.query("refresh") === "1";
+        const snapshot = await groupSnapshot({ force });
+        return c.json({
+          ok: true,
+          enabled: groupUploadEnabled(currentSettings()),
+          ...snapshot,
+          uploads: store.listGroupUploads(20),
+        });
+      }),
+    );
+
+    /**
+     * 手动传一份（或一个版本的全部勾选项）。
+     *
+     * 上传本身要几分钟，不能在路由里等：起后台任务，立刻回。状态进库，页面
+     * 靠 GET /group 与事件通道看进度。
+     */
+    app.post(
+      "/group/upload",
+      route(async (c) => {
+        const body = (await readJson(c)) ?? {};
+        const tag = typeof body.tag === "string" ? body.tag.trim() : "";
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        const force = body.force === true;
+        const settings = currentSettings();
+        if (!groupUploadEnabled(settings)) {
+          return fail(c, 409, "GROUP_DISABLED", "还没有选群，或者一份安装包都没勾", "group");
+        }
+        if (!tag) return fail(c, 400, "TAG_REQUIRED", "缺少 tag", "tag");
+
+        const version = store.getVersion(tag);
+        if (!version) return fail(c, 404, "VERSION_NOT_FOUND", "库里没有版本 " + tag);
+
+        // 不带 name：把这个版本勾选的全部传一遍（走完整的通知流程）。
+        if (!name) {
+          void groupPush
+            .pushVersion(
+              {
+                tag,
+                version: version.digest?.version ?? null,
+                summary: version.digest?.summary ?? null,
+                assets: version.assets,
+              },
+              { source: "manual" },
+            )
+            .catch((error) => logWarn("oh-releases 手动发版本失败：" + messageOf(error)));
+          return c.json({ ok: true, started: true, tag, groupId: settings.group.id });
+        }
+
+        if (!version.assets.some((asset) => asset.name === name)) {
+          return fail(c, 404, "ASSET_NOT_FOUND", "这一版没有附件 " + name, "name");
+        }
+        void groupPush
+          .pushAsset(tag, name, { source: "manual", force })
+          .catch((error) => logWarn("oh-releases 手动传文件失败：" + messageOf(error)));
+        return c.json({ ok: true, started: true, tag, name, groupId: settings.group.id });
+      }),
+    );
+
+    /** 发群记录。按 tag 过滤，不带 tag 就给最近这些。 */
+    app.get(
+      "/group/uploads",
+      route(async (c) => {
+        const tag = String(c.req.query("tag") ?? "").trim();
+        const items = tag ? store.listGroupUploadsForTag(tag) : store.listGroupUploads(50);
+        return c.json({ ok: true, tag: tag || null, items });
       }),
     );
 

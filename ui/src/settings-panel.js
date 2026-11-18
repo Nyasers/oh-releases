@@ -5,11 +5,13 @@ import {
   Busy,
   ErrorState,
   Inline,
+  Select,
   SettingsPage,
   SettingsRow,
   SettingsSection,
   SettingsStack,
   Tabs,
+  TextArea,
   TextInput,
 } from "@hana/app-sdk/components";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
@@ -68,6 +70,10 @@ const FIELD_LABEL = {
   downloadDir: "下载目录",
   mirror: "下载源",
   body: "请求体",
+  group: "发到群",
+  "group.id": "群号",
+  "group.suffixes": "传到群的安装包",
+  "group.message": "群里那句话",
 };
 
 function fieldLabel(field) {
@@ -392,16 +398,17 @@ function SourceRow({ mirror, probe, onSave }) {
 }
 
 /**
- * 自动下载：按后缀多选，分组与命名跟下载页一致。
+ * 按后缀多选安装包。自动下载与发到群用的是同一个控件：选项来自最近一次
+ * 更新（库里最新那版）的安装包条目，勾的单位是后缀。
  *
- * 选项来自最近一次更新（库里最新那版）的安装包条目。勾的单位是后缀：后缀决定
- * 这个文件是什么、能不能装，版本号只是同一种东西的不同变体。
+ * 后缀决定这个文件是什么、能不能装，版本号只是同一种东西的不同变体，所以
+ * 勾“exe”就是“以后每个版本的 Windows 安装包”。
  *
  * 展示沿下载页那套：按“安装包 / 压缩包”分组，名字去掉版本号（版本号已经不提供
  * 信息量，抹掉后剩下平台与架构才看得清），右侧给大小。同一个后缀下有多份时
  * 合一行并标出份数。已勾但本版没发的后缀仍然列出，否则用户以为配置被删了。
  */
-function AutoDownloadRow({ choices, selected, onChange }) {
+function AssetSuffixRow({ title, hintIdle, hintActive, emptyHint, choices, selected, onChange }) {
   const items = Array.isArray(choices?.items) ? choices.items : [];
   const set = new Set(selected);
 
@@ -414,8 +421,8 @@ function AutoDownloadRow({ choices, selected, onChange }) {
 
   if (!items.length) {
     return h(SettingsRow, {
-      label: "自动下载安装包",
-      hint: "还没有可选的安装包：先跑一次检查，等最新版本的附件清单入库后，这里会按后缀列出条目。",
+      label: title,
+      hint: emptyHint,
       control: h("span", { className: "or-set-muted" }, "暂无可选项"),
     });
   }
@@ -479,21 +486,151 @@ function AutoDownloadRow({ choices, selected, onChange }) {
       : null;
 
   return h(SettingsRow, {
-    label: "自动下载安装包",
-    hint:
-      (count ? "已选 " + count + " 种后缀，" : "未勾选任何项，") +
-      "发现新版本时把这类文件各下一份，后缀跨版本不变。清单取自 " +
-      (tag ?? "最新版本") +
-      "。",
+    label: title,
+    hint: (count ? "已选 " + count + " 种后缀，" : "未勾选任何项，") + (count ? hintActive : hintIdle) + "清单取自 " + (tag ?? "最新版本") + "。",
     layout: "stacked",
     control: h(
       "div",
-      { className: "or-assetlist", role: "group", "aria-label": "自动下载的安装包" },
+      { className: "or-assetlist", role: "group", "aria-label": title },
       groupHead("安装包", "双击安装", installers),
       groupHead("压缩包", "解压后使用", archives),
       groupHead("其他", null, others),
     ),
   });
+}
+
+/**
+ * 发版到群：一个群 + 几种安装包 + 一句话。
+ *
+ * 三件事缺一不可，所以整块只在能真正发的时候才看起来是“开着的”：服务调不
+ * 到、QQ 没登录、没选群、没勾安装包，都各自在提示里说清楚是哪一类。
+ *
+ * 群号存字符串：QQ 号在 JS 数字精度内也会在某些库/序列化里被改写成科学计数法，
+ * 存字符串就不会有“看着是群号、发出去是 9.95e8”这种事。
+ */
+function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing, onOpenHanaOneBot }) {
+  const groups = Array.isArray(service?.groups) ? service.groups : [];
+  const reachable = service?.service?.reachable === true;
+  const online = service?.service?.online === true;
+  const currentId = group.id || "";
+
+  const options = [{ value: "", label: "不传到任何群" }];
+  for (const item of groups) {
+    options.push({
+      value: item.id,
+      label: (item.name || item.id) + "（" + item.id + (item.memberCount ? " · " + item.memberCount + " 人" : "") + "）",
+    });
+  }
+  // 已选但不在列表里（换号、退群、列表还没拉回来）：补一条，否则控件显示空白，
+  // 而库里其实存着一个群号，看起来像被重置了。
+  if (currentId && !groups.some((item) => item.id === currentId)) {
+    options.push({ value: currentId, label: (group.name ? group.name + "（" : "") + currentId + (group.name ? "）" : "") });
+  }
+
+  const statusNotice = (() => {
+    if (!service) return null;
+    if (!reachable) {
+      const message = service.service?.message ?? service.service?.code ?? "服务调不到";
+      return h(
+        Notice,
+        { tone: "error", title: "连不上 HanaOneBot" },
+        h(
+          "div",
+          null,
+          h("p", null, message),
+          h(
+            "p",
+            null,
+            "要发到群，需要装 HanaOneBot（用它的自研 NTQQ 协议端），并给 oh-releases 授予 app/services.call。",
+          ),
+          onOpenHanaOneBot
+            ? h("div", { className: "or-set-notice__action" }, h(Button, { variant: "secondary", size: "sm", onClick: onOpenHanaOneBot }, "打开 HanaOneBot"))
+            : null,
+        ),
+      );
+    }
+    if (!online) {
+      return h(Notice, {
+        tone: "warn",
+        title: "HanaOneBot 的 QQ 还没登录",
+        children: h(
+          "div",
+          null,
+          h("p", null, "服务在，但协议端没上线（当前：" + (service.service?.loginState ?? "未知") + "）。"),
+          h("p", null, "去 HanaOneBot 卡片扫码；没登录前设置能存，但文件传不上去。"),
+          onOpenHanaOneBot
+            ? h("div", { className: "or-set-notice__action" }, h(Button, { variant: "secondary", size: "sm", onClick: onOpenHanaOneBot }, "打开 HanaOneBot"))
+            : null,
+        ),
+      });
+    }
+    return h(Notice, {
+      tone: "info",
+      title: "已连接 HanaOneBot",
+      children:
+        "登录账号 " +
+        (service.service?.nickname || "（无名）") +
+        "（" +
+        (service.service?.uin ?? "?") +
+        "），能看到 " +
+        (Array.isArray(service.groups) ? service.groups.length : 0) +
+        " 个群。",
+    });
+  })();
+
+  return h(
+    SettingsStack,
+    { gap: "md", className: "or-set-stack" },
+    statusNotice,
+    service?.groupsError
+      ? h(Notice, { tone: "warn", title: "群列表没拉到" }, service.groupsError.message)
+      : null,
+    h(SettingsRow, {
+      label: "传到哪个群",
+      layout: "stacked",
+      hint: online
+        ? "现选一个群。发之前先确认这个群里的人是该收到安装包的。"
+        : "HanaOneBot 上线后才能选群；也可以先在它那边登录，再回来点“刷新群列表”。",
+      control: h(
+        Inline,
+        { gap: "sm", align: "center", wrap: true },
+        h(Select, {
+          options,
+          value: currentId,
+          onChange: (next) => {
+            const picked = groups.find((item) => item.id === next) ?? null;
+            onPatch({ id: next, name: picked ? picked.name : next ? group.name : "" });
+          },
+          ariaLabel: "发到哪个群",
+          className: "or-set-groupselect",
+        }),
+        h(Button, { variant: "ghost", size: "sm", loading: refreshing, onClick: onRefresh }, "刷新群列表"),
+      ),
+    }),
+    h(AssetSuffixRow, {
+      title: "传到群的安装包",
+      hintIdle: "不会自动传任何文件。",
+      hintActive: "每发现一个新版本，这类文件下好之后就传到群里。",
+      emptyHint: "还没有可选的安装包：先跑一次检查，等最新版本的附件清单入库后，这里会按后缀列出条目。",
+      choices,
+      selected: group.suffixes,
+      onChange: (next) => onPatch({ suffixes: next }),
+    }),
+    h(SettingsRow, {
+      label: "群里那句话",
+      layout: "stacked",
+      hint: "文件传完后在群里发的一段话。占位符：{version} {tag} {files} {summary}；留空就只传文件、不发文字。",
+      control: h(TextArea, {
+        value: group.message,
+        onChange: (event) => onPatch({ message: event.target.value }, { debounce: true }),
+        rows: 3,
+        spellCheck: false,
+        placeholder: "HanaAgent {version} 已发布，安装包已传到群文件：\n{files}",
+        "aria-label": "发群时附带的话",
+        className: "or-set-msgarea",
+      }),
+    }),
+  );
 }
 
 // ---------------------------------------------------------------- 面板
@@ -514,6 +651,11 @@ export function SettingsPanel({ onSaved }) {
   const [downloadDir, setDownloadDir] = React.useState("");
   const [mirror, setMirror] = React.useState("");
   const [mirrorProbe, setMirrorProbe] = React.useState(null);
+  // 发到群：群号 / 群名 / 要传的后缀 / 附带那句话
+  const [group, setGroup] = React.useState({ id: "", name: "", suffixes: [], message: "" });
+  // HanaOneBot 的服务状态与群列表（直接拿后端探好的结果）
+  const [groupService, setGroupService] = React.useState(null);
+  const [groupRefreshing, setGroupRefreshing] = React.useState(false);
 
   // 可选项：检查间隔的档位、自动下载能勾的附件。
   const [intervals, setIntervals] = React.useState(null);
@@ -551,6 +693,17 @@ export function SettingsPanel({ onSaved }) {
     setDownloadDir(typeof settings.downloadDir === "string" ? settings.downloadDir : "");
     setMirror(typeof settings.mirror === "string" ? settings.mirror : "");
     setMirrorProbe(settings.mirrorProbe ?? null);
+    if (settings.group && typeof settings.group === "object") {
+      const saved = settings.group;
+      setGroup({
+        id: typeof saved.id === "string" ? saved.id : "",
+        name: typeof saved.name === "string" ? saved.name : "",
+        suffixes: Array.isArray(saved.suffixes) ? saved.suffixes : [],
+        message: typeof saved.message === "string" ? saved.message : "",
+      });
+    }
+    // 服务状态只在带了这一块时覆盖：PUT 的响应不带它，不该把已有的探测结果抹掉。
+    if (payload?.groupService !== undefined) setGroupService(payload.groupService ?? null);
   }, []);
 
   const load = React.useCallback(async () => {
@@ -720,6 +873,34 @@ export function SettingsPanel({ onSaved }) {
     [applyServerSettings, onSaved],
   );
 
+  /** 发到群的字段：先改本地状态，再写回去。文字类走防抖，勾选类即时存。 */
+  const patchGroup = React.useCallback(
+    (patch, options) => {
+      setGroup((prev) => ({ ...prev, ...patch }));
+      const body = { group: patch };
+      if (options && options.debounce) saveDebounced(body);
+      else saveNow(body);
+    },
+    [saveNow, saveDebounced],
+  );
+
+  /** 重新问一遍 HanaOneBot 在不在、群有哪些。 */
+  const refreshGroups = React.useCallback(async () => {
+    setGroupRefreshing(true);
+    try {
+      const payload = await api("group?refresh=1");
+      setGroupService(payload);
+    } catch (error) {
+      setGroupService({
+        service: { reachable: false, code: error.code ?? "REQUEST_FAILED", message: error.message },
+        groups: null,
+        groupsError: null,
+      });
+    } finally {
+      setGroupRefreshing(false);
+    }
+  }, []);
+
   // ---- 渲染
 
   if (loading) {
@@ -793,7 +974,11 @@ export function SettingsPanel({ onSaved }) {
               }),
             ),
           }),
-          h(AutoDownloadRow, {
+          h(AssetSuffixRow, {
+            title: "自动下载安装包",
+            hintIdle: "发现新版本时不会自动下任何东西。",
+            hintActive: "发现新版本时把这类文件各下一份，后缀跨版本不变。",
+            emptyHint: "还没有可选的安装包：先跑一次检查，等最新版本的附件清单入库后，这里会按后缀列出条目。",
             choices: assetChoices,
             selected: autoDownloadSuffixes,
             onChange: (next) => {
@@ -859,6 +1044,22 @@ export function SettingsPanel({ onSaved }) {
             ),
           }),
         ),
+      ),
+
+      h(
+        SettingsSection,
+        {
+          title: "发到群",
+          description: "新版本出现时，把安装包传到 QQ 群文件，并在群里说一声。走 HanaOneBot 的服务。",
+        },
+        h(GroupSection, {
+          group,
+          service: groupService,
+          choices: assetChoices,
+          onPatch: patchGroup,
+          onRefresh: refreshGroups,
+          refreshing: groupRefreshing,
+        }),
       ),
 
       h(Notice, { tone: notice?.tone ?? "info", title: notice?.title }, notice?.message ?? null),

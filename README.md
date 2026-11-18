@@ -1,6 +1,6 @@
 # OH Releases
 
-一个 Hana v2 App，订阅 [HanaAgent](https://github.com/liliMozi/openhanako) 的 Release。新版本出现就发系统通知，并在独立卡片里逐版展示更新内容与可下载资产。整条链路不需要 Agent 参与，也不依赖 GitHub API 配额。
+一个 Hana v2 App，订阅 [HanaAgent](https://github.com/liliMozi/openhanako) 的 Release。新版本出现就发系统通知，在独立卡片里逐版展示更新内容与可下载资产，还能把安装包自动传到 QQ 群。整条链路不需要 Agent 参与，也不依赖 GitHub API 配额。
 
 ## 它做什么
 
@@ -9,6 +9,7 @@
 - **展示**：一张整页卡，顶部切“版本 / 设置”；版本视图左侧版本列表，正文区是变更条目，右侧是安装包 / 压缩包 / 清单三组资产
 - **下载**：常驻下载服务维护一个全局连接池，断点续传、分片并行、进度回传，下完按官方 sha256 校验；下载源由用户自己配（直连 GitHub 或自填反代前缀）
 - **下载页**：主页第三个视图，实时看总速度、连接占用、每个任务的进度；支持暂停、继续、取消，连接数按 2 的幂调节
+- **发到群**：新版本入库后，把勾过的安装包传到指定 QQ 群的文件里，再在群里发一句话。走 [HanaOneBot](../HanaOneBot) 的 `app:hanaonebot/call` 服务，装包本身由本 App 自己下（镜像、续传、sha256 校验都在这一条路上）
 - **未读提醒**：库里有没看过的版本时，卡片页按钮与页内“版本”标签各带一颗点；停在最新一版就算看过
 
 ## 目录
@@ -24,6 +25,8 @@ src/lib/poll.js        轮询、附件抓取、通知文案
 src/lib/unread.js      未读计数、已读锚点、卡片状态点
 src/lib/settings.js    设置项定义、默认值与校验
 src/lib/download.js    下载任务编排，经下载服务落到 runtime/downloader.mjs
+src/lib/group.js       与 HanaOneBot 的跨 App 服务打交道（状态 / 群列表 / 上传 / 发消息）
+src/lib/group-push.js  发群编排：本地拿文件 → 入队 → 轮询 → 群里说一声
 src/lib/download-service.js  与常驻下载服务的双向通信（runtime.fetch）
 runtime/service.mjs    常驻下载服务：任务表、连接池、状态回传
 runtime/pool.mjs       进程级连接池（跨任务共享）
@@ -41,6 +44,7 @@ pnpm install
 pnpm run check          # 语法/import/manifest 检查 + 构建
 pnpm run test:backfill  # 回填与断口逻辑（离线，打桩上游）
 pnpm run test:download  # 下载器逻辑（离线，打桩文件与网络）
+pnpm run test:group     # 发群编排（离线，假 sdk 扮 HanaOneBot）
 pnpm run pack           # 产出 releases/oh-releases-v0.1.0.zip
 pnpm run install:local  # 装进本机宿主
 ```
@@ -88,6 +92,27 @@ pnpm run install:local  # 装进本机宿主
 宿主那边的 chrome 描述是运行态：卡片页面没挂载时写不进去（`POST /activity` 的
 `views` 读数能看出来）。所以人在别的应用里时，真正跨得过去的提醒是系统通知；
 标签上的这颗点管的是“人就停在这张卡上，但没在看最新那一版”。
+
+## 发到群
+
+新版本入库后，按勾选的后缀把安装包传到指定 QQ 群：先是本 App 自己把文件下到本地
+（镜像、续传、sha256 校验都在下载那条路上），再把**本机路径**交给 HanaOneBot 上传。
+不把 GitHub 直链交给它：它的下载器没有镜像、没有续传，而且入队前会把整份文件读进内存。
+
+为什么分两步、为什么用 `hana_*` 动作：宿主给 App 调本机服务的单次请求上限是 30 秒
+（`ctx.runtime.fetch` 的 timeout 上限），一个安装包传不完。所以上传拆成
+「`hana_upload_group_file` 入队拿 job_id → `hana_get_upload_job` 每 2 秒问一次」，
+同步的 `upload_group_file` 仍然在，但不适合大文件。
+
+状态落在 `group_uploads` 表（`tag` + 文件名 一行）：`preparing` → `uploading` →
+`done` / `failed`。同一份文件只传一次，库里已经 `done` 的会被跳过；页面上那颗丸子
+变成失败态后可以手动重传（`force`），协议端会把同名文件标成 `existed`，不会重复占空间。
+
+群里那句话是可编辑的模板，四个占位符：`{version}` / `{tag}` / `{files}` / `{summary}`。
+只在这一次真的有文件传上去时发一封，留空就只传文件。
+
+依赖另一侧：HanaOneBot 要装着、QQ 要在线，本 App 要拿到 `app/services.call` 授权。
+这三件缺任何一件，设置页都会直接指出来是哪一件。
 
 ## 设置在哪
 
