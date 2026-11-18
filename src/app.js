@@ -662,6 +662,7 @@ export default defineApp(async (sdk) => {
 
     if (first.ok) {
       clearPending(tag, name);
+      nudgeGroupPush(tag);
       return { ...first, attempts: 1 };
     }
     if (!isRetryableFailure(first)) {
@@ -712,6 +713,7 @@ export default defineApp(async (sdk) => {
 
       if (outcome.ok) {
         clearPending(tag, name);
+        nudgeGroupPush(tag);
         return;
       }
       if (!isRetryableFailure(outcome)) {
@@ -762,6 +764,34 @@ export default defineApp(async (sdk) => {
     if (!book[key]) return;
     delete book[key];
     writePending(book);
+  }
+
+  /**
+   * 一份文件落地后，把发群这件事再提一次。
+   *
+   * 发群要等整批下完，所以下完的那一刻才是发的时候。背景重试链落地时根本没人在
+   * 轮询边上等，这里得自己把机会抓回来；小延一拍，给同批其他文件一个跟上的缝隙。
+   */
+  let landedPushTimer = null;
+  function nudgeGroupPush(tag) {
+    if (!groupUploadEnabled(currentSettings())) return;
+    if (landedPushTimer) clearTimeout(landedPushTimer);
+    landedPushTimer = setTimeout(() => {
+      landedPushTimer = null;
+      const version = store.getVersion(tag);
+      if (!version) return;
+      void groupPush
+        .pushVersion(
+          {
+            tag,
+            version: version.digest?.version ?? null,
+            summary: version.digest?.summary ?? null,
+            assets: version.assets,
+          },
+          { source: "auto" },
+        )
+        .catch((error) => logWarn("oh-releases 下完后补发群失败：" + messageOf(error)));
+    }, 8000);
   }
 
   /** 这份到底落地了没有：先看内存账簿，再看下载服务自己的快照。 */
@@ -836,7 +866,10 @@ export default defineApp(async (sdk) => {
           const started = await startDownloadJob({ tag, name, source: "auto" });
           if (!started.ok) return;
           const result = started.done ? await started.done : null;
-          if (result && result.ok) clearPending(tag, name);
+          if (result && result.ok) {
+            clearPending(tag, name);
+            nudgeGroupPush(tag);
+          }
         })().catch((error) => logWarn("自动下载重试没起来：" + messageOf(error)));
       }
     } finally {
@@ -974,6 +1007,9 @@ export default defineApp(async (sdk) => {
       if (groupUploadEnabled(currentSettings())) {
         try {
           const pushed = await groupPush.pushVersion(version, { source: "auto" });
+          if (pushed && pushed.skipped === "waiting-download") {
+            logInfo("oh-releases 发群再等等：还有 " + (pushed.missing ?? []).length + " 份没下完");
+          }
           if (pushed && pushed.ok === false && pushed.code !== "GROUP_DISABLED") {
             logWarn("oh-releases 发到群没完成：" + JSON.stringify(pushed.failed ?? pushed.code));
           }

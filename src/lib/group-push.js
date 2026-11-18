@@ -606,15 +606,30 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     const all = (Array.isArray(version.assets) ? version.assets : []).filter(
       (asset) => asset && typeof asset.name === "string" && asset.name,
     );
-    // 传哪些文件，看实际下载了什么。没下到本地的文件不该出现在群里，也不该为它
-    // 再去拉一遍网。没注入这个能力时（离线测试）退回按后缀择。
+
+    // 传哪些文件，看实际下载了什么；但只要下载清单里还有没落地的，就整批先不发。
+    // 群里发一半、过半小时再补一半，比晚一会儿发难看多了。
     let assets;
     if (typeof isDownloaded === "function") {
-      assets = [];
-      for (const asset of all) {
-        if (await isDownloaded({ tag: version.tag, name: asset.name })) assets.push(asset);
+      const settings = describeGroup().settings ?? {};
+      const autoSuffixes = Array.isArray(settings.autoDownloadSuffixes) ? settings.autoDownloadSuffixes : [];
+      // 有下载清单就以它为准，缺一份都先不发；没配清单就传手头已经有的。
+      const wanted = autoSuffixes.length ? pickAssetsBySuffix(all, autoSuffixes) : all;
+      const landed = [];
+      for (const asset of wanted) {
+        if (await isDownloaded({ tag: version.tag, name: asset.name })) landed.push(asset);
       }
-      if (!assets.length) return { ok: true, tag: version.tag, skipped: "nothing-downloaded", results: [] };
+      if (autoSuffixes.length && landed.length < wanted.length) {
+        return {
+          ok: true,
+          tag: version.tag,
+          skipped: "waiting-download",
+          missing: wanted.filter((asset) => !landed.includes(asset)).map((asset) => asset.name),
+          results: [],
+        };
+      }
+      if (!landed.length) return { ok: true, tag: version.tag, skipped: "nothing-downloaded", results: [] };
+      assets = landed;
     } else {
       assets = pickAssetsBySuffix(all, group.suffixes);
       if (!assets.length) return { ok: true, tag: version.tag, skipped: "no-matching-asset", results: [] };

@@ -569,6 +569,20 @@ async function main() {
     }).pushVersion(VERSION, { source: "manual", force: true });
     check("没下载就不传", quiet.skipped === "nothing-downloaded", JSON.stringify(quiet));
     check("没传也就不发卡", !quietSdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+
+    // 配了下载清单但还没下完：整批先不发，等下完再发。
+    const partialSdk = makeSdk();
+    const partial = await createGroupPusher({
+      sdk: partialSdk,
+      store,
+      getSettings: () => ({ ...settingsWithGroup(), autoDownloadSuffixes: ["exe", "zip"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      isDownloaded: ({ name }) => name.endsWith(".exe"),
+    }).pushVersion(VERSION, { source: "auto" });
+    check("下完之前整批不发", partial.skipped === "waiting-download", JSON.stringify(partial));
+    check("缺的那份写清楚", Array.isArray(partial.missing) && partial.missing.length === 1, JSON.stringify(partial.missing));
+    check("一个文件也没传", !partialSdk.calls.some((call) => call.payload.action === "hana_upload_group_file"));
+    check("也没发卡", !partialSdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
   });
 
   await scenario("14. 关掉发送更新内容：只传文件", async ({ store }) => {
