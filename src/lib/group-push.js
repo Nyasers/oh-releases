@@ -578,8 +578,23 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     });
     if (!nodes.length) return null;
 
+    // 卡片外观：标题行写版本，预览行写分节目录，底部写条数。
+    // 默认的「群聊的聊天记录」在这种发版场景里什么也没说。
+    const label = typeof version.version === "string" ? version.version : version.tag;
+    const news = [];
+    for (const kind of KIND_ORDER) {
+      const n = items.filter((item) => item && item.kind === kind).length;
+      if (n > 0) news.push((KIND_LABEL[kind] ?? kind) + " · " + n + " 条");
+    }
+    if (uploaded.length) news.push("Assets · " + uploaded.length + " 个文件");
+    const preview = {
+      source: "HanaAgent " + label,
+      news: news.slice(0, 6),
+      summary: "查看 " + nodes.length + " 条转发消息",
+    };
+
     if (self.uin > 0) {
-      const sent = await sendGroupForward(sdk, group.id, nodes);
+      const sent = await sendGroupForward(sdk, group.id, nodes, preview);
       if (sent.ok) return { ok: true, kind: "forward", resId: sent.resId ?? null, nodes: nodes.length };
       warn("合并转发没发出去，退成普通消息：" + (sent.message ?? sent.code ?? "未知错误"));
     }

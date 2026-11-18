@@ -219,6 +219,10 @@ async function main() {
     check("没有退成普通文字", !sdk.calls.some((call) => call.payload.action === "send_group_msg"));
     const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
     check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
+    const preview = forward?.payload?.params?.preview ?? {};
+    check("卡片标题写版本", preview.source === "HanaAgent 1.2.3", JSON.stringify(preview));
+    check("预览行是分节目录", Array.isArray(preview.news) && preview.news.includes("新功能 · 2 条"), JSON.stringify(preview.news));
+    check("底部写条数", /^查看 \d+ 条转发消息$/.test(String(preview.summary)), String(preview.summary));
     const nodes = forward?.payload?.params?.messages ?? [];
     check("节点数 = 概览 + 新功能 + 修复 + Assets", nodes.length === 4, "实际 " + nodes.length);
     check("节点作者是机器人自己", nodes.every((node) => node.data.uin === 1161722058), JSON.stringify(nodes.map((n) => n.data.uin)));

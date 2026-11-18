@@ -264,7 +264,7 @@ export async function sendGroupText(sdk, groupId, text) {
  * 节点只给 text，名字用分节标签（桌面端显示它，手机端仍显示机器人昵称）；uin
  * 必须是机器人自己的真号——转发节点的发送者得是个正数，也只能是它本人。
  */
-export async function sendGroupForward(sdk, groupId, nodes) {
+export async function sendGroupForward(sdk, groupId, nodes, preview) {
   const list = Array.isArray(nodes) ? nodes : [];
   if (list.length === 0) return { ok: true, skipped: true };
   const messages = list.map((node) => ({
@@ -277,7 +277,16 @@ export async function sendGroupForward(sdk, groupId, nodes) {
       content: [{ type: "text", data: { text: String(node.text ?? "") } }],
     },
   }));
-  const result = await callAction(sdk, ACTIONS.sendForward, { group_id: Number(groupId), messages }, 30000);
+  const params = { group_id: Number(groupId), messages };
+  // 卡片外观：标题行、预览行、底部那句。不给就由协议端从节点自己抽。
+  if (preview && typeof preview === "object") {
+    const clean = {};
+    if (Array.isArray(preview.news) && preview.news.length) clean.news = preview.news.map(String);
+    if (typeof preview.source === "string" && preview.source.trim()) clean.source = preview.source.trim();
+    if (typeof preview.summary === "string" && preview.summary.trim()) clean.summary = preview.summary.trim();
+    if (Object.keys(clean).length) params.preview = clean;
+  }
+  const result = await callAction(sdk, ACTIONS.sendForward, params, 30000);
   if (!result.ok) return result;
   return {
     ok: true,
