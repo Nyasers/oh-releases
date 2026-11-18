@@ -593,7 +593,8 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
   for (const item of groups) {
     options.push({
       value: item.id,
-      label: (item.name || item.id) + " (" + item.id + (item.memberCount ? " · " + item.memberCount + " 人" : "") + ")",
+      // 人数会变，不当回事；群号写前面，扫一眼就知道是不是那个群。
+      label: "[" + item.id + "] " + (item.name || item.id),
     });
   }
   // 已选但不在列表里（换号、退群、列表还没拉回来）：补一条，否则控件显示空白，
