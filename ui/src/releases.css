@@ -639,6 +639,25 @@ body.hs-page {
 /* ── 资产分组 ───────────────────────────────────────────────────── */
 /* 「资产」下面三个平行小节：安装包 / 压缩包 / 清单与校验。
    每组自带标题、计数与一句用途说明，空组不渲染。 */
+/* 发群失败时的提示条：平时不占位，出错才长出来一条。 */
+.or-asset-retry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--hs-space-8);
+  flex-wrap: wrap;
+  margin: 0 0 var(--hs-space-12);
+  padding: var(--hs-space-8) var(--hs-space-12);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn, #d98324) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn, #d98324) 26%, transparent);
+}
+
+.or-asset-retry__text {
+  font-size: 11.5px;
+  color: var(--text);
+  min-width: 0;
+}
 .or-asset-group + .or-asset-group {
   margin-top: var(--hs-space-16);
 }

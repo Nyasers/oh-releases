@@ -533,17 +533,8 @@ function AssetRow({ tag, asset, progress, onDownload, downloading, upload, onUpl
         "重传",
       ),
     );
-  } else if (groupEnabled && (isInstaller(asset) || isArchive(asset))) {
-    uploadAction = h(
-      "button",
-      {
-        type: "button",
-        className: "or-pill or-pill--idle",
-        onClick: () => onUpload(tag, asset),
-        title: "传到群文件（没下过会先下载）",
-      },
-      "传群",
-    );
+  // 发群是自动任务：这里不提供“现在就传”的入口。只有真出过错时才给重试，
+  // 而且只给那一份——用户不需要知道怎么手动发起一轮发版。
   }
 
   return h(
@@ -1248,15 +1239,38 @@ function ReleasesCard() {
       setNotice(null);
       try {
         await postJson("group/upload", { tag, name: asset.name });
-        setNotice("已开始把 " + asset.name + " 传到群，传完会在群里说一声。");
-        // 先本地标一步，不然按钮会停在“传群”上一两秒才变。
+        setNotice("已重新排上 " + asset.name + "，传完会在群里说一声。");
+        // 先本地标一步，那一行的丸子立刻回到“传中”，还顺手启动进度轮询。
         applyUploadEvent({ tag, name: asset.name, state: "preparing" });
       } catch (err) {
-        setNotice("传群失败：" + err.message, "warn");
+        setNotice("重试失败：" + err.message, "warn");
       }
     },
     [applyUploadEvent],
   );
+
+  /**
+   * 重试发群：把这一版里失败的、以及没开始的都重排一遍。
+   *
+   * 页面上不提供“现在就传”：发群是自动化的事。但中断或失败之后总得有个出口，
+   * 这个按钮就是那个出口。后端会跳过已经传成功的，只补缺的。
+   */
+  const [retryingGroup, setRetryingGroup] = React.useState(false);
+  const onRetryGroup = React.useCallback(async () => {
+    if (!currentTag) return;
+    setRetryingGroup(true);
+    setNotice(null);
+    try {
+      await postJson("group/upload", { tag: currentTag });
+      const rows = await api("group/uploads?tag=" + encodeURIComponent(currentTag));
+      applyUploadRows(currentTag, rows?.items);
+      setNotice("已重新把这一版排上传，进度会自己更新。");
+    } catch (err) {
+      setNotice("重试失败：" + err.message, "warn");
+    } finally {
+      setRetryingGroup(false);
+    }
+  }, [currentTag, applyUploadRows]);
 
   /** 下载所有可安装的程序：只拿安装包，不含压缩包与清单。 */
   const onDownloadAll = React.useCallback(async () => {
@@ -1593,7 +1607,10 @@ function ReleasesCard() {
   for (const row of Array.isArray(currentDetail?.groupUploads) ? currentDetail.groupUploads : []) {
     if (row && typeof row.name === "string") uploadsByName[row.name] = row;
   }
-  const groupEnabled = appState?.settings?.groupEnabled === true;
+  /** 失败或中断的那几份：只有它们才需要重试入口。 */
+  const failedUploads = (Array.isArray(currentDetail?.groupUploads) ? currentDetail.groupUploads : []).filter(
+    (row) => row && row.state === "failed",
+  );
 
   /**
    * 资产区：安装包 / 压缩包 / 清单与校验，三组平行。
@@ -1632,7 +1649,6 @@ function ReleasesCard() {
                   downloading: Boolean(downloading[currentTag + "/" + asset.name]),
                   upload: uploadsByName[asset.name] ?? null,
                   onUpload,
-                  groupEnabled,
                 }),
               ),
             ),
@@ -1648,6 +1664,23 @@ function ReleasesCard() {
         h("h2", { className: "hs-heading" }, "资产"),
         h("span", { className: "hs-caption" }, currentDetail.assets.length + " 个文件"),
       ),
+      // 发群是自动任务，平时这里不出声；有失败或中断才给一行提示与重试。
+      failedUploads.length
+        ? h(
+            "div",
+            { className: "or-asset-retry" },
+            h(
+              "span",
+              { className: "or-asset-retry__text" },
+              failedUploads.length + " 份没传进群" + (failedUploads[0]?.error ? "：" + failedUploads[0].error : ""),
+            ),
+            h(
+              Button,
+              { variant: "secondary", size: "sm", loading: retryingGroup, onClick: onRetryGroup },
+              "重试发群",
+            ),
+          )
+        : null,
       group(
         "installers",
         "安装包",

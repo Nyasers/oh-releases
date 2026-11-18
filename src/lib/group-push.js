@@ -232,6 +232,34 @@ export function buildReleaseNodes({
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** 正在跑的上传超过这么久没更新，就当它断了（进程重启、任务被队列淘汰）。 */
+export const STALE_UPLOAD_MS = 15 * 60 * 1000;
+
+/**
+ * 把“看着还在传、其实已经没人推着”的记录改成失败。
+ *
+ * App 重载、协议端重启都会把轮询链断掉，而那些行会永远停在 preparing /
+ * uploading：页面上转圈不动，自动流程也不会重跑它。启动时与每次读状态前扫
+ * 一遍，让它们变成可重试的 failed。
+ */
+export function sweepStaleUploads(store, { now = Date.now(), maxAgeMs = STALE_UPLOAD_MS } = {}) {
+  const rows = store.listGroupUploads(200);
+  let changed = 0;
+  for (const row of rows) {
+    if (row.state !== "preparing" && row.state !== "uploading") continue;
+    const stamp = Number(row.updatedAt ?? 0);
+    if (Number.isFinite(stamp) && now - stamp < maxAgeMs) continue;
+    store.saveGroupUpload({
+      ...row,
+      state: "failed",
+      error: "上传中断（进程重启或任务丢失），可以重试",
+      updatedAt: now,
+    });
+    changed += 1;
+  }
+  return changed;
+}
+
 /**
  * @param {object} deps
  * @param {object} deps.sdk         宿主上下文（发服务请求、写日志）
@@ -578,10 +606,13 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     const uploaded = results.filter((item) => item.ok && !item.skipped);
     const failed = results.filter((item) => !item.ok);
 
-    // 4. 通知群：只在这次真的传上去东西时发。
+    // 4. 通知群：只在这次真的传上去东西时发，且这一版只发一次——后面补传
+    //    成功的那几份不再重新吆喝一遍，免得群里出现同一版的两张卡。
+    const announcedKey = "group_announced:" + version.tag;
     let announced = null;
-    if (uploaded.length > 0) {
+    if (uploaded.length > 0 && store.getState(announcedKey, null) !== "1") {
       announced = await announce({ version, group, files: uploaded.map((item) => item.name) });
+      if (announced && announced.ok) store.setState(announcedKey, "1");
       if (announced && announced.ok === false) warn("发版通知没发出去：" + (announced.message ?? ""));
     }
 

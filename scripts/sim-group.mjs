@@ -22,7 +22,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createGroupPusher } from "../src/lib/group-push.js";
+import { createGroupPusher, sweepStaleUploads } from "../src/lib/group-push.js";
 import { defaultSettings } from "../src/lib/settings.js";
 import { openStore } from "../src/lib/store.js";
 
@@ -424,6 +424,44 @@ async function main() {
     check("带发布日期", /发布于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(first), first);
     check("带上一版", first.includes("上一版 v1.2.2"), first);
     check("带各类计数", first.includes("新功能 2 · 修复 1"), first);
+  });
+
+  await scenario("12. 中断的上传扫成失败，才有人能重试", async ({ store }) => {
+    const old = Date.now() - 60 * 60 * 1000;
+    store.saveGroupUpload({ tag: "v1.2.3", name: "a.exe", groupId: "995019322", state: "uploading", jobId: "j1", sent: 10, total: 100, updatedAt: old });
+    store.saveGroupUpload({ tag: "v1.2.3", name: "b.exe", groupId: "995019322", state: "preparing", updatedAt: old });
+    store.saveGroupUpload({ tag: "v1.2.3", name: "c.exe", groupId: "995019322", state: "uploading", jobId: "j2", updatedAt: Date.now() });
+    const changed = sweepStaleUploads(store);
+    check("扫到两条", changed === 2, String(changed));
+    const rows = store.listGroupUploadsForTag("v1.2.3");
+    const byName = Object.fromEntries(rows.map((row) => [row.name, row]));
+    check("旧的 uploading 变 failed", byName["a.exe"]?.state === "failed", JSON.stringify(byName["a.exe"]));
+    check("旧的 preparing 变 failed", byName["b.exe"]?.state === "failed", JSON.stringify(byName["b.exe"]));
+    check("还在跑的不动", byName["c.exe"]?.state === "uploading");
+    check("失败原因说清是中断", /中断/.test(String(byName["a.exe"]?.error)), String(byName["a.exe"]?.error));
+  });
+
+  await scenario("13. 同一版只吆喝一次", async ({ store }) => {
+    const first = makeSdk();
+    const base = {
+      store,
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    };
+    await createGroupPusher({ ...base, sdk: first, getSettings: () => settingsWithGroup({ suffixes: ["exe"] }) }).pushVersion(VERSION, {
+      source: "auto",
+    });
+    check("第一次发了转发", first.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check("库里记下已通知", store.getState("group_announced:v1.2.3", null) === "1");
+
+    // 后来把 zip 也勾上了：补传成功，但不再重发一张卡。
+    const second = makeSdk();
+    const out = await createGroupPusher({
+      ...base,
+      sdk: second,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
+    }).pushVersion(VERSION, { source: "retry" });
+    check("补传了 zip", out.uploaded.length === 1 && out.uploaded[0].includes(".zip"), JSON.stringify(out.uploaded));
+    check("没有再发转发", !second.calls.some((call) => call.payload.action === "send_group_forward_msg"));
   });
 
   console.log("");

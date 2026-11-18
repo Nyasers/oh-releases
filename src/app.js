@@ -35,7 +35,7 @@ import {
   setPoolLimit,
 } from "./lib/download-service.js";
 import { createJobs, downloadKey } from "./lib/jobs.js";
-import { createGroupPusher } from "./lib/group-push.js";
+import { createGroupPusher, sweepStaleUploads } from "./lib/group-push.js";
 import { listFolders, listGroups, probeService } from "./lib/group.js";
 import { ensureAssets, notificationFor, pollOnce, readAssetsKnown } from "./lib/poll.js";
 import {
@@ -760,6 +760,40 @@ export default defineApp(async (sdk) => {
   // ------------------------------------------------------------ 轮询
 
   /**
+   * 补传上次没成的。
+   *
+   * 自动流程只在新版本出现时跑一次；掉线、重启、限流都会留下 failed 的行。每次
+   * 检查时对最新一版补一次，attempts 超过 2 次就停手——剩下的交给页面上的手动重试，
+   * 不把一个真发不出去的文件反复往群里撞。
+   */
+  async function retryFailedGroupUploads() {
+    const newest = store.listVersions({ limit: 1, offset: 0 }).items[0];
+    if (!newest) return null;
+    sweepStaleUploads(store);
+    const pending = store
+      .listGroupUploadsForTag(newest.tag)
+      .filter((row) => row.state === "failed" && row.attempts <= 2);
+    if (!pending.length) return null;
+    const version = store.getVersion(newest.tag);
+    if (!version) return null;
+    logWarn("oh-releases 补传发群：" + pending.map((row) => row.name).join("、"));
+    try {
+      return await groupPush.pushVersion(
+        {
+          tag: newest.tag,
+          version: typeof version.digest?.version === "string" ? version.digest.version : null,
+          summary: version.digest?.summary ?? null,
+          assets: version.assets,
+        },
+        { source: "retry" },
+      );
+    } catch (error) {
+      logWarn("oh-releases 补传失败：" + messageOf(error));
+      return null;
+    }
+  }
+
+  /**
    * 跑一次检查。有新版本就入库、发通知，必要时自动下载。
    *
    * 通知失败（没授权、桌面不可用）不影响入库：能看到的更新内容比一条通知重要。
@@ -770,7 +804,11 @@ export default defineApp(async (sdk) => {
       logWarn("oh-releases 检查失败：" + messageOf(result.error));
       return result;
     }
-    if (result.notModified) return result;
+    if (result.notModified) {
+      // 没有新版本也可能有上一轮没传成的东西。
+      if (groupUploadEnabled(currentSettings())) await retryFailedGroupUploads();
+      return result;
+    }
 
     for (const version of result.newVersions) {
       const note = notificationFor(version);
@@ -810,6 +848,9 @@ export default defineApp(async (sdk) => {
         logWarn("oh-releases 未读状态点没写上：" + messageOf(error));
       }
     }
+
+    // 最后再补一遍之前没传成的（含新版本里失败的那几份）。
+    if (groupUploadEnabled(currentSettings())) await retryFailedGroupUploads();
     return result;
   }
 
@@ -1217,6 +1258,9 @@ export default defineApp(async (sdk) => {
             .finally(() => refreshingRef.delete(tag));
         }
 
+        // 上个进程断掉的上传先标成失败，页面才会给出重试入口，不再一直转圈。
+        sweepStaleUploads(store);
+
         return c.json({
           ok: true,
           tag: version.tag,
@@ -1583,6 +1627,7 @@ export default defineApp(async (sdk) => {
       route(async (c) => {
         const force = c.req.query("refresh") === "1";
         const snapshot = await groupSnapshot({ force });
+        sweepStaleUploads(store);
         return c.json({
           ok: true,
           enabled: groupUploadEnabled(currentSettings()),
@@ -1645,6 +1690,7 @@ export default defineApp(async (sdk) => {
       "/group/uploads",
       route(async (c) => {
         const tag = String(c.req.query("tag") ?? "").trim();
+        sweepStaleUploads(store);
         const items = tag ? store.listGroupUploadsForTag(tag) : store.listGroupUploads(50);
         return c.json({ ok: true, tag: tag || null, items });
       }),
