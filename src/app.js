@@ -1669,7 +1669,8 @@ export default defineApp(async (sdk) => {
                 summary: version.digest?.summary ?? null,
                 assets: version.assets,
               },
-              { source: "manual" },
+              // 手动发一版一律重传：用户点这个按钮不是为了听“已经传过了”。
+              { source: "manual", force: true },
             )
             .catch((error) => logWarn("oh-releases 手动发版本失败：" + messageOf(error)));
           return c.json({ ok: true, started: true, tag, groupId: settings.group.id });
@@ -1680,8 +1681,7 @@ export default defineApp(async (sdk) => {
         }
         void groupPush
           .pushAsset(tag, name, { source: "manual", force })
-          .catch((error) => logWarn("oh-releases 手动传文件失败：" + messageOf(error)));
-        return c.json({ ok: true, started: true, tag, name, groupId: settings.group.id });
+          .catch((error) => logWarn("oh-releases 手动传文件失败：" + messageOf(error)));        return c.json({ ok: true, started: true, tag, name, groupId: settings.group.id });
       }),
     );
 

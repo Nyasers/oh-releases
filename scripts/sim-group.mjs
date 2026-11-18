@@ -268,6 +268,16 @@ async function main() {
     check("没有新上传", out.uploaded.length === 0, JSON.stringify(out.uploaded));
     check("没有发转发也没发文字", !sdk.calls.some((call) => call.payload.action === "send_group_forward_msg" || call.payload.action === "send_group_msg"));
     check("没有重新入队", !sdk.calls.some((call) => call.payload.action === "hana_upload_group_file"));
+
+    // 手动发一版不是“确认一下”，是“重传”：已传过的也要再上去一遍。
+    const manualSdk = makeSdk();
+    const manual = await createGroupPusher({ ...deps, sdk: manualSdk }).pushVersion(VERSION, {
+      source: "manual",
+      force: true,
+    });
+    check("手动发会重传已传过的", manual.uploaded.length === 2, JSON.stringify(manual.uploaded));
+    check("手动发不跳过任何一份", !manual.results.some((item) => item.skipped), JSON.stringify(manual.results));
+    check("手动发仍然只吆喝一次", !manualSdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
   });
 
   await scenario("3. 入队就被拒（QQ 掉线）", async ({ store }) => {

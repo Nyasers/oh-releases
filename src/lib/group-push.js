@@ -575,7 +575,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
    * 串行：协议端的上传通道是独占的，并发只会互相拖慢，而且这些文件本来就是
    * 同一个版本的配套件，没有并行必要。
    */
-  async function pushVersion(version, { source = "auto" } = {}) {
+  async function pushVersion(version, { source = "auto", force = false } = {}) {
     const { group, enabled } = describeGroup();
     if (!enabled) return { ok: false, code: "GROUP_DISABLED", tag: version?.tag ?? null };
     if (!version || typeof version.tag !== "string" || !version.tag) {
@@ -588,7 +588,8 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
 
     const results = [];
     for (const asset of assets) {
-      results.push(await pushAsset(version.tag, asset.name, { source }));
+      // 手动发一版不跳过已传过的：用户主动点了，就是要重传，不是要“确认一下”。
+      results.push(await pushAsset(version.tag, asset.name, { source, force }));
     }
 
     const uploaded = results.filter((item) => item.ok && !item.skipped);

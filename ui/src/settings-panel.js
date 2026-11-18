@@ -688,7 +688,7 @@ function GroupSection({ group, service, choices, onPatch, onRefresh, refreshing,
       layout: "stacked",
       hint:
         "平时用不上——新版本下完之后自动就发。只有补发、或者上一轮彻底没发出去时，用这里把最新一版重新排上队：" +
-        "已经传成功的文件会跳过，这一版在这个群已经发过卡也不会重发。",
+        "传过的也会重传一遍（你点了就是要重传，不是要听一句“已经传过了”）；这一版在这个群已经发过卡就不会再发一张。",
       control: h(
         Inline,
         { gap: "sm", align: "center", wrap: true },
