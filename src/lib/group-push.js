@@ -101,6 +101,12 @@ export function formatSize(bytes) {
 }
 
 /** ISO 时间 → unix 秒。合并转发的节点时间要的是秒，不是毫秒。 */
+/** 上一版的 tag：版本记录里没有就退回 digest 里那份。 */
+function previousTagOf(version, detail) {
+  const value = version?.previousTag ?? detail?.previousTag ?? null;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
 function unixSeconds(iso) {
   const ms = Date.parse(String(iso ?? ""));
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
@@ -131,14 +137,15 @@ function previewLines(text, max = 3) {
 /**
  * 把一个版本摊成合并转发的节点，也就是卡片页的纯文字版。
  *
- * 一句一条，像有人在群里一句一句讲：
- *   1. 发布信息、摘要、各类条数
- *   2. 新功能 / 修复 / 改进 / 迁移，每条变更的标题、概括、细节各占一条
- *   3. 最后一节 Assets：**实际上传成功的那几份**，文件名 + 大小 一条，sha256 一条
+ * 一条变更一个节点，就是卡片页的纯文字版：
+ *   1. 每条变更：`[新功能] [重要] 标题` 一行，下面跟它的概括与补充说明
+ *   2. 最后是 Assets：**实际上传成功的那几份**，文件名 + 大小 + sha256
+ *
+ * 顺序照 digest 给的原样，不按类型重排——卡片页就是这个顺序。
  *
  * 作者就是机器人自己：每个节点的 name 都写它的昵称，不拿这个字段做表述。手机端会拿
- * uin 去解析真实昵称，桌面端读 name——两边显示的本来就是同一个名字。本节是什么，
- * 靠单独一条分节标签。
+ * uin 去解析真实昵称，桌面端读 name——两边显示的本来就是同一个名字。版本号与发布日期
+ * 由卡片自己带着，正文里不再重复。
  *
  * 每个节点的时间都写成这一版的发布时间，而不是转发的发送时间：这张卡讲的是那一版
  * 什么时候发的，不是我们什么时候补发的。
@@ -167,51 +174,33 @@ export function buildReleaseNodes({
     if (line) nodes.push({ name, uin, ...at, text: clampText(line, NODE_TEXT_MAX) });
   };
 
-  // ---- 开头：发布信息、摘要、各类条数，各一句
-  // 不再写「HanaAgent <版本>」：卡片标题就是它，点开后那一层顶上也是同一个标题。
-  const published = formatPublished(publishedAt);
-  const meta = [];
-  if (published) meta.push("发布于 " + published);
-  if (previousTag) meta.push("上一版 " + previousTag);
-  if (meta.length) push(meta.join("，"));
-
+  // ---- 开头先讲一句这版干了什么（发布日期与计数交给卡片自己，正文不重复）
   const brief = pickZh(summary);
   if (brief) push(brief);
 
-  const counts = [];
-  for (const kind of KIND_ORDER) {
-    const n = list.filter((item) => item && item.kind === kind).length;
-    if (n > 0) counts.push((KIND_LABEL[kind] ?? kind) + " " + n + " 条");
-  }
-  if (counts.length) push("这次 " + counts.join("、") + "。");
-
-  // ---- 变更：一句一条，像在群里一句一句讲
-  for (const kind of KIND_ORDER) {
-    const group = list.filter((item) => item && item.kind === kind);
-    if (!group.length) continue;
-    push("【" + (KIND_LABEL[kind] ?? kind) + " · " + group.length + " 条】");
-    for (const item of group) {
-      const title = pickZh(item.title);
-      const marker = item.importance === "high" ? " ［重要］" : "";
-      if (title) push(title + marker);
-      const itemBrief = pickZh(item.summary);
-      if (itemBrief) push(itemBrief);
-      for (const detail of Array.isArray(item.details) ? item.details : []) {
-        const line = pickZh(detail);
-        if (line) push(line);
-      }
+  // ---- 一条变更一个节点：类型标签 + 条目标题，下面跟它的概括与细节
+  // 顺序照 digest 里给的来，不按类型重排——卡片页就是那个顺序。
+  for (const item of list) {
+    if (!item) continue;
+    const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
+    const title = pickZh(item.title);
+    const lines = ["[" + kindLabel + "]" + (title ? " " + title : "")];
+    const itemBrief = pickZh(item.summary);
+    if (itemBrief) lines.push(itemBrief);
+    for (const detail of Array.isArray(item.details) ? item.details : []) {
+      const line = pickZh(detail);
+      if (line) lines.push(line);
     }
+    push(lines.join("\n"));
   }
 
   // ---- 最后一节：Assets。只列真实传上去的那几份，每份一个节点给名字、大小、sha256
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
-  if (uploaded.length) {
-    push("【Assets · " + uploaded.length + " 个文件】");
-    for (const file of uploaded) {
-      const size = formatSize(file.size);
-      push(file.name + (size ? "（" + size + "）" : ""));
-      if (file.sha256) push("sha256 " + file.sha256);
-    }
+  for (const file of uploaded) {
+    const size = formatSize(file.size);
+    const lines = [file.name + (size ? " (" + size + ")" : "")];
+    if (file.sha256) lines.push("sha256 " + file.sha256);
+    push(lines.join("\n"));
   }
 
   return nodes;
@@ -540,7 +529,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       tag: version.tag,
       version: typeof version.version === "string" ? version.version : null,
       publishedAt: digest.generatedAt ?? null,
-      previousTag: detail?.previousTag ?? version.previousTag ?? null,
+      previousTag: previousTagOf(version, detail),
       summary: version.summary?.zh ?? digest.summary?.zh ?? "",
       items,
       files: uploaded,
@@ -549,20 +538,15 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     });
     if (!nodes.length) return null;
 
-    // 卡片外观：标题写版本，中间是摘要（按句切成两三行），底部是发布时间。
+    // 卡片外观：标题写版本，中间一行写清这版从哪算起，底部是发布时间。
     // 默认的「群聊的聊天记录」与「查看 N 条转发消息」在这种发版场景里什么也没说。
     const label = typeof version.version === "string" ? version.version : version.tag;
     const brief = version.summary?.zh ?? digest.summary?.zh ?? "";
-    const sectionLines = [];
-    for (const kind of KIND_ORDER) {
-      const n = items.filter((item) => item && item.kind === kind).length;
-      if (n > 0) sectionLines.push((KIND_LABEL[kind] ?? kind) + " · " + n + " 条");
-    }
-    if (uploaded.length) sectionLines.push("Assets · " + uploaded.length + " 个文件");
+    const previousTag = previousTagOf(version, detail);
     const summaryLines = previewLines(brief);
     const preview = {
       source: "HanaAgent " + label,
-      news: summaryLines.length ? summaryLines : sectionLines.slice(0, 6),
+      news: previousTag ? ["自" + previousTag + "以来的更新内容"] : summaryLines,
       summary: formatPublished(digest.generatedAt) ?? "查看 " + nodes.length + " 条转发消息",
     };
 

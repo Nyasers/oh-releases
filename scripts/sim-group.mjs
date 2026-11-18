@@ -220,7 +220,7 @@ async function main() {
     const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
     check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
     const preview = forward?.payload?.params?.preview ?? {};
-    check("卡片标题写版本", preview.source === "HanaAgent 1.2.3", JSON.stringify(preview));
+    check("卡片标题是版本号", preview.source === "HanaAgent 1.2.3", JSON.stringify(preview));
     check("预览行是摘要", Array.isArray(preview.news) && preview.news.join("").includes("修了三处崩溃"), JSON.stringify(preview.news));
     check("底部写发布时间", /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}|查看 \d+ 条转发消息)$/.test(String(preview.summary)), String(preview.summary));
     const nodes = forward?.payload?.params?.messages ?? [];
@@ -232,22 +232,21 @@ async function main() {
       JSON.stringify(nodes.map((n) => n.data.name)),
     );
 
-    check("一句一条，没有多行节点", nodes.every((node) => !node.data.content[0].data.text.includes("\n")), JSON.stringify(texts.filter((t) => t.includes("\n"))));
-    check("不重复版本号", !texts.some((text) => text.startsWith("HanaAgent 1.2.3")), JSON.stringify(texts.slice(0, 2)));
-    check("摘要自己一条", texts.includes("修了三处崩溃，换了新图标。"), JSON.stringify(texts.slice(0, 3)));
-    check("计数自己一条", texts.includes("这次 新功能 2 条、修复 1 条。"), JSON.stringify(texts.slice(0, 3)));
+    check("没有发布信息条", !texts.some((text) => text.startsWith("发布于")), JSON.stringify(texts));
+    check("没有计数条", !texts.some((text) => text.startsWith("这次")), JSON.stringify(texts));
+    check("没有分节标题条", !texts.some((text) => /^【(新功能|修复|改进|迁移)/.test(text)), JSON.stringify(texts));
 
-    check("分节标签自己一条", texts.includes("【新功能 · 2 条】"), JSON.stringify(texts));
-    check("条目标题自己一条", texts.includes("草稿保留 ［重要］"), JSON.stringify(texts));
-    check("条目概括自己一条", texts.includes("草稿附件跨重启保留。"), JSON.stringify(texts));
-    check("细节自己一条", texts.includes("只有图片的草稿也能恢复。"), JSON.stringify(texts));
+    check("开头先讲一句这版干了什么", texts[0] === "修了三处崩溃，换了新图标。", JSON.stringify(texts[0]));
+    check("一条变更一个节点", texts[1] === "[新功能] 草稿保留\n草稿附件跨重启保留。\n只有图片的草稿也能恢复。", JSON.stringify(texts[1]));
+    check("不标重要", !texts.some((text) => text.includes("[重要]")), JSON.stringify(texts));
+    check("第二条接着来", texts[2] === "[新功能] 图片标注\n发送前可以标注图片。", JSON.stringify(texts[2]));
+    check("顺序照 digest 来", texts[3] === "[修复] 三处崩溃\n修了三处崩溃。", JSON.stringify(texts[3]));
 
-    check("Assets 只列真传上去的两份", texts.includes("【Assets · 2 个文件】"), JSON.stringify(texts));
-    check("Assets 带文件名与大小", texts.includes("HanaAgent-Setup-1.2.3.exe（598 MB）"), JSON.stringify(texts));
-    check("Assets 带 sha256", texts.includes("sha256 " + "a".repeat(64)), JSON.stringify(texts));
+    check("Assets 只列真传上去的两份", texts.filter((text) => /^HanaAgent-/.test(text)).length === 2, JSON.stringify(texts));
+    check("文件一条带大小与 sha256", texts.includes("HanaAgent-Setup-1.2.3.exe (598 MB)\nsha256 " + "a".repeat(64)), JSON.stringify(texts));
     check("没传的 latest.yml 不出现", !texts.some((text) => text.includes("latest.yml")), JSON.stringify(texts));
-    check("分节顺序不变", texts.indexOf("【新功能 · 2 条】") < texts.indexOf("【修复 · 1 条】") && texts.indexOf("【修复 · 1 条】") < texts.indexOf("【Assets · 2 个文件】"), JSON.stringify(texts));
-    check("每节第一条紧跟标签", texts[texts.indexOf("【新功能 · 2 条】") + 1] === "草稿保留 ［重要］", JSON.stringify(texts));
+    check("Assets 在最后", /^HanaAgent-/.test(texts[texts.length - 2]) && /^HanaAgent-/.test(texts[texts.length - 1]), JSON.stringify(texts.slice(-2)));
+    check("没有 Assets 标题条", !texts.some((text) => text.startsWith("【Assets")), JSON.stringify(texts));
 
     const lastUploadJob = sdk.calls.map((call) => call.payload.action).lastIndexOf("hana_get_upload_job");
     const forwardAt = sdk.calls.findIndex((call) => call.payload.action === "send_group_forward_msg");
@@ -367,8 +366,8 @@ async function main() {
     check("上传仍然成功", out.uploaded.length === 1, JSON.stringify(out));
     check("退成普通消息", out.announced?.kind === "text", JSON.stringify(out.announced));
     const messages = sentMessages(sdk);
-    check("正文逐条发全了", messages.length >= 8, "实际 " + messages.length);
-    check("退路里也有 Assets", messages.some((text) => text.startsWith("【Assets · 1 个文件】")), JSON.stringify(messages.slice(-3)));
+    check("正文逐条发全了", messages.length >= 5, "实际 " + messages.length);
+    check("退路里也有 Assets", messages.some((text) => /^HanaAgent-Setup-1\.2\.3\.exe/.test(text)), JSON.stringify(messages.slice(-3)));
   });
 
   await scenario("9. 指定的群文件夹：先换成 id 再传", async ({ store }) => {
@@ -426,7 +425,7 @@ async function main() {
     await pusher.pushVersion(VERSION, { source: "auto" });
     const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
     const first = forward?.payload?.params?.messages?.[0]?.data?.content?.[0]?.data?.text ?? "";
-    check("开头是发布时间", first.startsWith("发布于 "), first.split("\n")[0]);
+    check("开头是这版摘要", first === "修了三处崩溃，换了新图标。", first);
     const expected = Math.floor(Date.parse("2026-11-07T08:44:00.000Z") / 1000);
     const nodes = forward?.payload?.params?.messages ?? [];
     check(
@@ -434,11 +433,11 @@ async function main() {
       nodes.length > 0 && nodes.every((node) => node.data.time === expected),
       JSON.stringify(nodes.map((node) => node.data.time)),
     );
-    check("带发布日期", /发布于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(first), first);
-    check("带上一版", first.includes("上一版 v1.2.2"), first);
-    check("带各类计数", nodes.some((node) => node.data.content[0].data.text === "这次 新功能 2 条、修复 1 条。"), JSON.stringify(nodes.map((n) => n.data.content[0].data.text)));
     const preview = forward?.payload?.params?.preview ?? {};
+    check("卡片标题是版本号", preview.source === "HanaAgent 1.2.3", preview.source);
+    check("中间写清从哪版算起", JSON.stringify(preview.news) === JSON.stringify(["自v1.2.2以来的更新内容"]), JSON.stringify(preview.news));
     check("卡片底部是发布时间", /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(String(preview.summary)), String(preview.summary));
+    check("节点里不再写日期与计数", !nodes.some((node) => /发布于|这次 /.test(node.data.content[0].data.text)), JSON.stringify(nodes.map((n) => n.data.content[0].data.text)));
   });
 
   await scenario("12. 中断的上传扫成失败，才有人能重试", async ({ store }) => {
