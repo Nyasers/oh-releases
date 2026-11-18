@@ -620,10 +620,9 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
       : null,
     h(SettingsRow, {
       label: "传到哪个群",
-      layout: "stacked",
       hint:
         online
-          ? "现选一个群。发之前先确认这个群里的人是该收到安装包的。"
+          ? "发之前先确认这个群里的人是该收到安装包的。"
           : "HanaOneBot 上线后才能选群。先到它那边登录，再回来点“刷新群列表”。",
       control: h(
         Inline,
@@ -643,8 +642,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
     }),
     h(SettingsRow, {
       label: "群里的文件夹",
-      layout: "stacked",
-      hint: "安装包传到群文件的哪个文件夹。选不到想要的说明还没建。",
+      hint: "选不到想要的说明还没建。",
       control: h(
         Inline,
         { gap: "sm", align: "center", wrap: true },
@@ -660,11 +658,6 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
           ? h("span", { className: "or-set-muted" }, "文件夹列表没拿到：" + service.foldersError.message)
           : null,
       ),
-    }),
-    h(SettingsRow, {
-      label: "传哪些文件",
-      hint: "自动下载里已经下到本地的那些，边下边传；没下下来的不传，也不会为了传群再去拉一遍。",
-      control: h("span", { className: "or-set-muted" }, "由自动下载决定"),
     }),
     h(SettingsRow, {
       label: "发送更新内容",
