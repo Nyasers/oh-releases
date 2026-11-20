@@ -1,21 +1,23 @@
 /**
- * src/lib/group.js — 与 HanaOneBot 的跨 App 服务打交道的那一层。
+ * src/lib/group.js — 与协议端打交道的那一层。
  *
- * 服务名 `app:hanaonebot/call`，payload 用 `method` 区分：`status` / `call` /
- * `actions` / `events`。发文件走 `call` + 动作名，动作名与语义沿用 OneBot 11：
- * 这里只用 `get_group_list` / `send_message` / `upload_group_file`。
+ * 传输走标准 OneBot 12：动作是 `POST <url> {action, params, echo}`，带 Bearer JWT。
+ * 服务 `app:hanaonebot/call` 只用来问一次入口（`method: "endpoint"`），
+ * 不再经它搬动作。
  *
- * 上传为什么不用同步动作：宿主给 App 调本机服务的单次请求上限是 30 秒，而一个
- * 安装包传不完，同步调用必然在对端还没传完时就被切断。协议端因此另有两个任务式
- * 动作 `hana_upload_group_file` / `hana_get_upload_job`：入队拿 job_id，再按
- * 秒轮询。这里的 `startUpload` / `uploadJob` 就是这两个动作的封装。
+ * 为什么动作名还带前缀：`qq.*` 是 QQ 平台能力、`hana.*` 是本实现的分片任务，
+ * 两者都是 v12 允许的扩展动作，换实现时自然找不到，不会让人误以为是标准。
+ *
+ * 为什么要经 runtime：App 进程建不了出站连接，转发由常驻下载服务里的
+ * `/onebot/call` 代发。
  *
  * 失败一律翻成 `{ ok:false, code, message }`，不把异常抛给上层：
  * "没装 HanaOneBot"、"没授权"、"QQ 没登录"、"群里没权限" 这几种要分开说，
  * 页面上才好给对应的下一步。
  */
+import { oneBotForward } from "./download-service.js";
 
-/** 提供方的服务名（宿主会给它铸成 app:<appId>/<name>）。 */
+/** 只用来拿入口；真正的动作不走它。 */
 export const SERVICE = "app:hanaonebot/call";
 
 /**
@@ -87,9 +89,55 @@ function unwrap(reply) {
   return { ok: false, code: "BAD_REPLY", message: "认不出的回应：" + JSON.stringify(reply).slice(0, 200) };
 }
 
-/** 调一个协议端动作。 */
+/** 入口缓存：url 与 JWT。换端口或重签时清掉即可 */
+let endpointCache = null;
+
+/** 问一次协议端在哪、凭什么；之后复用 */
+async function resolveEndpoint(sdk) {
+  if (endpointCache) return endpointCache;
+  const reply = await sdk.bus.request(SERVICE, { method: "endpoint" }, { timeout: 10000 }).catch(() => null);
+  if (!reply || reply.ok !== true || typeof reply.url !== "string") {
+    throw new Error(String(reply?.message ?? reply?.error ?? "协议端没有给出入口"));
+  }
+  endpointCache = { url: reply.url, token: String(reply.token ?? "") };
+  return endpointCache;
+}
+
+/** 传输失败时重置入口，下回重新问（端口可能变了） */
+export function resetEndpoint() {
+  endpointCache = null;
+}
+
+/**
+ * 调一次协议端动作。
+ *
+ * 传输是标准 OneBot 12，由常驻 runtime 代发：App 进程建不了出站连接。
+ * 失败一律翻成 { ok:false, code, message }，不抛异常。
+ */
 async function callAction(sdk, action, params, timeoutMs) {
-  const reply = await request(sdk, { method: "call", action, params }, timeoutMs);
+  let forwarded;
+  try {
+    const { url, token } = await resolveEndpoint(sdk);
+    forwarded = await oneBotForward(sdk, sdk.dataDir ?? ".", { url, token, action, params, timeoutMs });
+  } catch (error) {
+    const message = error && typeof error.message === "string" ? error.message : String(error);
+    const code = /timed? ?out|timeout/i.test(message) ? "REQUEST_TIMEOUT" : "SERVICE_UNAVAILABLE";
+    resetEndpoint();
+    return { ok: false, code, message };
+  }
+
+  if (forwarded.status === 401) {
+    // 凭证过期或签名密钥换了：下次重新问一次
+    resetEndpoint();
+    return { ok: false, code: "UNAUTHORIZED", message: "协议端拒绝了凭证，已重置入口，重试一次" };
+  }
+
+  let reply = null;
+  try {
+    reply = JSON.parse(forwarded.text);
+  } catch {
+    return { ok: false, code: "BAD_REPLY", message: `认不出的回包：${String(forwarded.text).slice(0, 200)}` };
+  }
   return unwrap(reply);
 }
 
@@ -102,26 +150,27 @@ async function callAction(sdk, action, params, timeoutMs) {
  *   { reachable:true, online:true, uin, nickname }  —— 可以传了
  */
 export async function probeService(sdk) {
-  const reply = await request(sdk, { method: "status" }, 10000);
-  if (reply && reply.__busError) {
-    return { reachable: false, online: false, code: reply.code, message: reply.message };
-  }
-  if (!reply || typeof reply !== "object" || reply.ok === false) {
+  const result = await callAction(sdk, "get_status", {}, 10000);
+  if (!result.ok) {
     return {
-      reachable: false,
+      reachable: result.code !== "SERVICE_UNAVAILABLE",
       online: false,
-      code: "PROTOCOL_UNAVAILABLE",
-      message: String(reply?.message ?? reply?.error ?? "协议端没有回应"),
+      code: result.code,
+      message: result.message,
     };
   }
+  const data = result.data && typeof result.data === "object" ? result.data : {};
+  const bot = Array.isArray(data.bots) ? data.bots[0] : null;
+  const self = bot && typeof bot.self === "object" ? bot.self : null;
+  const online = bot ? bot.online === true : data.online === true;
   return {
     reachable: true,
-    online: reply.online === true,
-    loginState: typeof reply.loginState === "string" ? reply.loginState : null,
-    loginMessage: typeof reply.loginMessage === "string" ? reply.loginMessage : null,
-    uin: reply.uin ?? null,
-    nickname: typeof reply.nickname === "string" ? reply.nickname : "",
-    platform: typeof reply.platform === "string" ? reply.platform : null,
+    online,
+    loginState: online ? "online" : data.good === false ? "offline" : null,
+    loginMessage: null,
+    uin: self?.user_id ?? null,
+    nickname: typeof self?.user_name === "string" ? self.user_name : "",
+    platform: typeof self?.platform === "string" ? self.platform : null,
   };
 }
 

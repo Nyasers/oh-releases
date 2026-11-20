@@ -294,6 +294,27 @@ export async function cancelDownload(sdk, dataDir, key) {
 }
 
 /** 服务在不在（不开服务，只查状态）。给「下载服务未运行」这类提示用。 */
+/**
+ * 通过常驻运行时调一次协议端动作。
+ *
+ * App 进程建不了出站连接，所以转发在 runtime 里做；这里只负责拿 runtimeId。
+ * 传输是标准 OneBot 12（POST <url>），动作名可以是标准名，也可以是带前缀的
+ * 扩展动作——v12 允许实现方这么做。
+ */
+export async function oneBotForward(sdk, dataDir, { url, token, action, params, timeoutMs }) {
+  const { runtimeId } = await ensureService(sdk, dataDir);
+  const response = await sdk.runtime.fetch(runtimeId, "/onebot/call", {
+    method: "POST",
+    body: JSON.stringify({ url, token, action, params, timeoutMs }),
+    timeoutMs: Math.min(Number(timeoutMs) || 30000, 29000),
+  });
+  const envelope = await response.json();
+  if (!envelope?.ok) {
+    throw new Error(String(envelope?.message ?? envelope?.error ?? "转发失败"));
+  }
+  return { status: Number(envelope.status) || 0, text: String(envelope.body ?? "") };
+}
+
 export function serviceKnown() {
   return Boolean(current);
 }

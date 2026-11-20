@@ -71,28 +71,45 @@ function makeSdk({
   }
   const jobTarget = new Map();
   const listOf = (folder) => ({ status: "ok", retcode: 0, data: { files: [...filesOf(folder)].map((file_name) => ({ file_name })) } });
-  return {
+  const api = {
     calls,
     bus: {
       async request(service, payload) {
         calls.push({ service, payload: JSON.parse(JSON.stringify(payload)) });
 
+        // 指路：动作本身不再走 bus，这里只回答入口在哪
+        if (payload.method === "endpoint") {
+          return { ok: true, url: "http://127.0.0.1:46311/onebot/v12", eventsUrl: "http://127.0.0.1:46311/onebot/v12/events", token: "sim-token", uin: "1161722058" };
+        }
+
         if (payload.method === "status") {
           return { ok: true, online: true, loginState: "online", uin: 1161722058, nickname: "NeNeko" };
         }
-        if (payload.method === "call" && payload.action === "get_group_root_files") {
+        // 标准动作：客户端现在问的是 get_status
+        if (payload.method === "call" && payload.action === "get_status") {
+          return {
+            status: "ok",
+            retcode: 0,
+            data: {
+              good: true,
+              online: true,
+              bots: [{ self: { platform: "qq", user_id: "1161722058", user_name: "NeNeko" }, online: true }],
+            },
+          };
+        }
+        if (payload.method === "call" && payload.action === "qq.get_group_root_files") {
           return { status: "ok", retcode: 0, data: { ...listOf(null).data, folders } };
         }
-        if (payload.method === "call" && payload.action === "get_group_files_by_folder") {
+        if (payload.method === "call" && payload.action === "qq.get_group_files_by_folder") {
           return listOf(payload.params.folder_id);
         }
-        if (payload.method === "call" && payload.action === "create_group_file_folder") {
+        if (payload.method === "call" && payload.action === "qq.create_group_file_folder") {
           if (!createFolderOk) {
             return { status: "failed", retcode: 1400, data: null, error: "新建目录被拒：154" };
           }
           return { status: "ok", retcode: 0, data: { folderId: "/NEW", name: payload.params.name } };
         }
-        if (payload.method === "call" && payload.action === "hana_upload_group_file") {
+        if (payload.method === "call" && payload.action === "hana.upload_group_file") {
           if (startError) {
             return { status: "failed", retcode: 1503, data: null, error: startError };
           }
@@ -104,7 +121,7 @@ function makeSdk({
             data: { job_id: jobId, state: "queued", target: "群 995019322 test.exe", total: 1000 },
           };
         }
-        if (payload.method === "call" && payload.action === "hana_get_upload_job") {
+        if (payload.method === "call" && payload.action === "hana.get_upload_job") {
           const jobId = payload.params.job_id;
           if (jobId === "missing") {
             return { status: "ok", retcode: 0, data: { job_id: jobId, state: "unknown" } };
@@ -134,14 +151,14 @@ function makeSdk({
             },
           };
         }
-        if (payload.method === "call" && payload.action === "send_group_msg") {
+        if (payload.method === "call" && payload.action === "send_message") {
           messageCount += 1;
           if (failMessageAt > 0 && messageCount === failMessageAt) {
             return { status: "failed", retcode: 1400, data: null, error: "发送失败：被限流" };
           }
           return { status: "ok", retcode: 0, data: { message_id: 700 + messageCount } };
         }
-        if (payload.method === "call" && payload.action === "send_group_forward_msg") {
+        if (payload.method === "call" && payload.action === "qq.send_group_forward_msg") {
           if (failForward) {
             return { status: "failed", retcode: 1400, data: null, error: "转发被拒" };
           }
@@ -151,6 +168,31 @@ function makeSdk({
       },
     },
   };
+
+  // 常驻运行时：动作调用的出口。模拟里把它当成一个转接器，回包形状与真实一致。
+  api.runtime = {
+    async get() {
+      return { runtimeId: "rt-sim", state: "ready", service: { state: "ready", port: 46311 } };
+    },
+    async start() {
+      return { runtimeId: "rt-sim", state: "ready", service: { state: "ready", port: 46311 } };
+    },
+    async stop() {},
+    async fetch(runtimeId, path, init) {
+      if (path !== "/onebot/call") {
+        return { json: async () => ({ ok: false, error: "not_found" }) };
+      }
+      const body = JSON.parse(init?.body ?? "{}");
+      const reply = await api.bus.request(body.url ? "app:hanaonebot/call" : "app:hanaonebot/call", {
+        method: "call",
+        action: body.action,
+        params: body.params ?? {},
+      });
+      return { json: async () => ({ ok: true, status: 200, body: JSON.stringify(reply) }) };
+    },
+  };
+
+  return api;
 }
 
 const VERSION = {
@@ -201,7 +243,7 @@ function settingsWithGroup(overrides = {}) {
 /** 把这一轮发出去的群消息文本取出来，按发送顺序。 */
 function sentMessages(sdk) {
   return sdk.calls
-    .filter((call) => call.payload.action === "send_group_msg")
+    .filter((call) => call.payload.action === "send_message")
     .map((call) => call.payload.params.message?.[0]?.data?.text ?? "");
 }
 
@@ -237,8 +279,8 @@ async function main() {
     check("库里两行 done", rows.length === 2 && rows.every((row) => row.state === "done"), JSON.stringify(rows));
     check("file_id 落库", rows.every((row) => typeof row.fileId === "string" && row.fileId.startsWith("FILE-")), JSON.stringify(rows));
 
-    check("没有退成普通文字", !sdk.calls.some((call) => call.payload.action === "send_group_msg"));
-    const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
+    check("没有退成普通文字", !sdk.calls.some((call) => call.payload.action === "send_message"));
+    const forward = sdk.calls.find((call) => call.payload.action === "qq.send_group_forward_msg");
     check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
     const preview = forward?.payload?.params?.preview ?? {};
     check("卡片标题是版本号", preview.source === "HanaAgent 1.2.3", JSON.stringify(preview));
@@ -291,8 +333,8 @@ async function main() {
     );
     check("没有 Assets 标题条", !texts.some((text) => text.startsWith("【Assets")), JSON.stringify(texts));
 
-    const lastUploadJob = sdk.calls.map((call) => call.payload.action).lastIndexOf("hana_get_upload_job");
-    const forwardAt = sdk.calls.findIndex((call) => call.payload.action === "send_group_forward_msg");
+    const lastUploadJob = sdk.calls.map((call) => call.payload.action).lastIndexOf("hana.get_upload_job");
+    const forwardAt = sdk.calls.findIndex((call) => call.payload.action === "qq.send_group_forward_msg");
     check("转发在上传全部结束之后", forwardAt > lastUploadJob, forwardAt + " vs " + lastUploadJob);
     check("推了进度事件", events.some((e) => e.payload.state === "uploading") && events.some((e) => e.payload.state === "done"));
   });
@@ -311,8 +353,8 @@ async function main() {
     const out = await createGroupPusher(deps).pushVersion(VERSION, { source: "auto" });
     const actions = sdk.calls.slice(before).map((call) => call.payload.action);
     check("没有新上传", out.uploaded.length === 0, JSON.stringify(out.uploaded));
-    check("没有发转发也没发文字", !actions.includes("send_group_forward_msg") && !actions.includes("send_group_msg"));
-    check("没有重新入队", !actions.includes("hana_upload_group_file"));
+    check("没有发转发也没发文字", !actions.includes("qq.send_group_forward_msg") && !actions.includes("send_message"));
+    check("没有重新入队", !actions.includes("hana.upload_group_file"));
 
     // 手动发一版不是重传：已传的不动，但卡要重发一张。
     const manualBefore = sdk.calls.length;
@@ -320,7 +362,7 @@ async function main() {
     const manualActions = sdk.calls.slice(manualBefore).map((call) => call.payload.action);
     check("手动发不重传已传的", manual.uploaded.length === 0, JSON.stringify(manual.uploaded));
     check("手动发跳过全部文件", manual.results.every((item) => item.skipped), JSON.stringify(manual.results));
-    check("手动发重发一张卡", manualActions.includes("send_group_forward_msg"), JSON.stringify(manualActions));
+    check("手动发重发一张卡", manualActions.includes("qq.send_group_forward_msg"), JSON.stringify(manualActions));
   });
 
   await scenario("2b. 群文件被删了：库里记着 done 也重传", async ({ store }) => {
@@ -357,7 +399,7 @@ async function main() {
     check("整体失败", out.ok === false);
     const rows = store.listGroupUploadsForTag("v1.2.3");
     check("两行都记失败", rows.length === 2 && rows.every((row) => row.state === "failed"), JSON.stringify(rows));
-    check("没有发转发", !sdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check("没有发转发", !sdk.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
   });
 
   await scenario("4. 轮询抖动：两次查询失败后照旧成功", async ({ store }) => {
@@ -378,13 +420,32 @@ async function main() {
     const sdk = {
       bus: {
         async request(service, payload) {
-          if (payload.action === "hana_upload_group_file") {
-            return { status: "ok", retcode: 0, data: { job_id: "missing", state: "queued", total: 1000 } };
-          }
-          if (payload.action === "hana_get_upload_job") {
-            return { status: "ok", retcode: 0, data: { job_id: "missing", state: "unknown" } };
+          // 入口指路：动作本身已经走 runtime 了
+          if (payload.method === "endpoint") {
+            return { ok: true, url: "http://127.0.0.1:46311/onebot/v12", token: "sim-token", uin: "1161722058" };
           }
           return { status: "failed", retcode: 1400, data: null, error: "unexpected" };
+        },
+      },
+      runtime: {
+        async get() {
+          return { runtimeId: "rt-sim", state: "ready", service: { state: "ready", port: 46311 } };
+        },
+        async start() {
+          return { runtimeId: "rt-sim", state: "ready", service: { state: "ready", port: 46311 } };
+        },
+        async stop() {},
+        async fetch(runtimeId, path, init) {
+          const body = JSON.parse(init?.body ?? "{}");
+          let reply;
+          if (body.action === "hana.upload_group_file") {
+            reply = { status: "ok", retcode: 0, data: { job_id: "missing", state: "queued", total: 1000 } };
+          } else if (body.action === "hana.get_upload_job") {
+            reply = { status: "ok", retcode: 0, data: { job_id: "missing", state: "unknown" } };
+          } else {
+            reply = { status: "failed", retcode: 1400, data: null, error: "unexpected" };
+          }
+          return { json: async () => ({ ok: true, status: 200, body: JSON.stringify(reply) }) };
         },
       },
     };
@@ -424,7 +485,7 @@ async function main() {
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("整体失败", out.ok === false);
-    check("没有入队", !sdk.calls.some((call) => call.payload.action === "hana_upload_group_file"));
+    check("没有入队", !sdk.calls.some((call) => call.payload.action === "hana.upload_group_file"));
     const row = store.getGroupUpload("v1.2.3", "HanaAgent-Setup-1.2.3.exe");
     check("记成 failed 且带原因", row?.state === "failed" && row?.error === "下载失败", JSON.stringify(row));
   });
@@ -455,9 +516,9 @@ async function main() {
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("上传成功", out.uploaded.length === 1, JSON.stringify(out));
-    const upload = sdk.calls.find((call) => call.payload.action === "hana_upload_group_file");
+    const upload = sdk.calls.find((call) => call.payload.action === "hana.upload_group_file");
     check("入队时带了目录 id", upload?.payload?.params?.folder === "/F1", JSON.stringify(upload?.payload?.params));
-    const listCalls = sdk.calls.filter((call) => call.payload.action === "get_group_root_files");
+    const listCalls = sdk.calls.filter((call) => call.payload.action === "qq.get_group_root_files");
     check("只列一次根目录", listCalls.length === 1, String(listCalls.length));
   });
 
@@ -471,7 +532,7 @@ async function main() {
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("整体失败", out.ok === false);
-    check("没有入队", !sdk.calls.some((call) => call.payload.action === "hana_upload_group_file"));
+    check("没有入队", !sdk.calls.some((call) => call.payload.action === "hana.upload_group_file"));
     const row = store.getGroupUpload("v1.2.3", "HanaAgent-Setup-1.2.3.exe");
     check("行上写明文件夹缺失", row?.state === "failed" && /文件夹/.test(String(row?.error)), JSON.stringify(row));
   });
@@ -498,7 +559,7 @@ async function main() {
       ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
     });
     await pusher.pushVersion(VERSION, { source: "auto" });
-    const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
+    const forward = sdk.calls.find((call) => call.payload.action === "qq.send_group_forward_msg");
     const first = forward?.payload?.params?.messages?.[0]?.data?.content?.[0]?.data?.text ?? "";
     check("开头是这一版的摘要", first === "修了三处崩溃，换了新图标。", first);
     const expected = Math.floor(Date.parse("2026-11-07T08:44:00.000Z") / 1000);
@@ -549,7 +610,7 @@ async function main() {
     await createGroupPusher({ ...base, getSettings: () => settingsWithGroup({ suffixes: ["exe"] }) }).pushVersion(VERSION, {
       source: "auto",
     });
-    check("第一次发了转发", first.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check("第一次发了转发", first.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
     check("库里记下已通知", store.getState("group_announced:995019322:v1.2.3", null) === "1");
 
     // 后来把 zip 也勾上了：补传成功，但不再重发一张卡。
@@ -563,7 +624,7 @@ async function main() {
     check("补传了 zip", out.uploaded.length === 1 && out.uploaded[0].includes(".zip"), JSON.stringify(out.uploaded));
     check(
       "没有再发转发",
-      !second.calls.slice(mark).some((call) => call.payload.action === "send_group_forward_msg"),
+      !second.calls.slice(mark).some((call) => call.payload.action === "qq.send_group_forward_msg"),
       JSON.stringify(second.calls.slice(mark).map((call) => call.payload.action)),
     );
 
@@ -574,7 +635,7 @@ async function main() {
       sdk: third,
       getSettings: () => settingsWithGroup({ id: "1134314543", suffixes: ["exe", "zip"] }),
     }).pushVersion(VERSION, { source: "auto" });
-    check("换群会再发一张卡", third.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check("换群会再发一张卡", third.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
   });
 
   await scenario("13b. 传哪些文件看实际下载，不看后缀", async ({ store }) => {
@@ -599,7 +660,7 @@ async function main() {
       isDownloaded: () => false,
     }).pushVersion(VERSION, { source: "manual", force: true });
     check("没下载就不传", quiet.skipped === "nothing-downloaded", JSON.stringify(quiet));
-    check("没传也就不发卡", !quietSdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check("没传也就不发卡", !quietSdk.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
 
     // 配了下载清单但还没下完：整批先不发，等下完再发。
     const partialSdk = makeSdk();
@@ -612,8 +673,8 @@ async function main() {
     }).pushVersion(VERSION, { source: "auto" });
     check("下完之前整批不发", partial.skipped === "waiting-download", JSON.stringify(partial));
     check("缺的那份写清楚", Array.isArray(partial.missing) && partial.missing.length === 1, JSON.stringify(partial.missing));
-    check("一个文件也没传", !partialSdk.calls.some((call) => call.payload.action === "hana_upload_group_file"));
-    check("也没发卡", !partialSdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check("一个文件也没传", !partialSdk.calls.some((call) => call.payload.action === "hana.upload_group_file"));
+    check("也没发卡", !partialSdk.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
   });
 
   await scenario("13c. 最后一份补齐时才发卡，补传不重传", async ({ store }) => {
@@ -632,7 +693,7 @@ async function main() {
 
     check("只补了缺的那一份", out.uploaded.length === 1 && out.uploaded[0] === ZIP, JSON.stringify(out.uploaded));
     check("已传的那份没重传", out.results.some((item) => item.skipped === "already-uploaded"), JSON.stringify(out.results));
-    const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
+    const forward = sdk.calls.find((call) => call.payload.action === "qq.send_group_forward_msg");
     check("补齐时才发卡", Boolean(forward), "没有 send_group_forward_msg");
     const texts = (forward?.payload?.params?.messages ?? []).map((node) => node.data.content[0].data.text);
     check("卡里列全两份", texts.some((text) => text.includes(EXE)) && texts.some((text) => text.includes(ZIP)), JSON.stringify(texts.slice(-4)));
@@ -647,7 +708,7 @@ async function main() {
     }).pushVersion(VERSION, { source: "retry" });
     check(
       "没东西可传就不再发卡",
-      !sdk.calls.slice(before).some((call) => call.payload.action === "send_group_forward_msg"),
+      !sdk.calls.slice(before).some((call) => call.payload.action === "qq.send_group_forward_msg"),
       JSON.stringify(sdk.calls.slice(before).map((call) => call.payload.action)),
     );
 
@@ -664,7 +725,7 @@ async function main() {
       bareOut.uploaded.length === 0 && bareOut.results.every((item) => item.skipped),
       JSON.stringify(bareOut.results),
     );
-    check("这一个还没发过卡，补发一张", bare.calls.some((call) => call.payload.action === "send_group_forward_msg"));
+    check("这一个还没发过卡，补发一张", bare.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
   });
 
   await scenario("14. 关掉发送更新内容：只传文件", async ({ store }) => {
@@ -677,8 +738,8 @@ async function main() {
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("文件照常传上去", out.uploaded.length === 1, JSON.stringify(out));
-    check("没有发转发", !sdk.calls.some((call) => call.payload.action === "send_group_forward_msg"));
-    check("也没有退成普通消息", !sdk.calls.some((call) => call.payload.action === "send_group_msg"));
+    check("没有发转发", !sdk.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
+    check("也没有退成普通消息", !sdk.calls.some((call) => call.payload.action === "send_message"));
   });
 
   console.log("");
