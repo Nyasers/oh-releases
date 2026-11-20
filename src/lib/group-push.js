@@ -107,8 +107,8 @@ function unixSeconds(iso) {
  *
  * 一条变更一个节点，就是卡片页的纯文字版：
  *   1. 每条变更：`[新功能] 标题` 一行，下面跟它的一句概括
- *   2. 最后是 Assets：**实际上传成功的那几份**，按 SHA256SUMS.txt 的格式列出
- *   3. 末尾一行完整更新日志：这一版在 GitHub 上的 Release 页面
+ *   2. Release 链接：这一版在 GitHub 上的页面
+ *   3. 最后是 Assets：**实际上传成功的那几份**，按 SHA256SUMS.txt 的格式逐条列出
  *
  * 概括只取一条，不再拼补充说明：合并转发卡的节点在手机上一屏只放得下两三行，
  * 细节留给 Release 页面。
@@ -163,17 +163,17 @@ export function buildReleaseNodes({
     push(lines.join("\n"));
   }
 
+  // ---- 收尾：这一版在 GitHub 上的页面。裸链接在 QQ 里会自动变成可点的蓝色链接，
+  // 跟在明细后面，让人读完条表就知道点哪儿看全部细节。
+  const tagText = typeof tag === "string" ? tag.trim() : "";
+  if (tagText) push("完整更新日志：\n" + releaseUrl(tagText));
+
   // ---- 最后一节：Assets。只列真实传上去的那几份，每份一个节点，一行按 SHA256SUMS.txt 的写法：
   // hash 在前、文件名在后，两个空格分隔，能直接与群文件里的校验单对照。
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
   for (const file of uploaded) {
     push(file.sha256 ? String(file.sha256) + "  " + file.name : file.name);
   }
-
-  // ---- 收尾：这一版在 GitHub 上的页面。裸链接在 QQ 里会自动变成可点的蓝色链接，
-  // 放最后一行是为了让人读完摘要就知道点哪儿看全部细节。
-  const tagText = typeof tag === "string" ? tag.trim() : "";
-  if (tagText) push("完整更新日志：\n" + releaseUrl(tagText));
 
   return nodes;
 }
@@ -509,7 +509,13 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
         ? digest.items
         : [];
     const byName = new Map(assets.map((asset) => [asset.name, asset]));
-    const uploaded = (Array.isArray(files) ? files : []).map((name) => {
+    // 清单要对应群里真实存在的那几份：这一轮可能一份没传（早就传过），
+    // 也可能部分失败，所以以群文件列表为准，本轮上传只用来定候选范围。
+    const wanted = (Array.isArray(files) ? files : []).filter((name) => typeof name === "string" && name);
+    const pool = wanted.length ? wanted : assets.map((asset) => asset.name).filter(Boolean);
+    const remote = await remoteNames(group, { fresh: true });
+    const present = remote ? pool.filter((name) => remote.has(name)) : wanted;
+    const uploaded = present.map((name) => {
       const asset = byName.get(name) ?? {};
       return {
         name,

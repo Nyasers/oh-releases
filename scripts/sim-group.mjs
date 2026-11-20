@@ -278,16 +278,16 @@ async function main() {
     check("没传的 latest.yml 不出现", !texts.some((text) => text.includes("latest.yml")), JSON.stringify(texts));
     const tail = texts.slice(-3);
     check(
-      "文件清单在链接之前，链接在末尾",
-      tail[0].startsWith("a".repeat(64)) &&
-        tail[1].startsWith("b".repeat(64)) &&
-        tail[2].startsWith("完整更新日志："),
+      "链接之后是文件清单",
+      tail[0].startsWith("完整更新日志：") &&
+        tail[1].startsWith("a".repeat(64)) &&
+        tail[2].startsWith("b".repeat(64)),
       JSON.stringify(tail),
     );
     check(
-      "末尾是完整更新日志的链接",
-      texts[texts.length - 1] === "完整更新日志：\nhttps://github.com/liliMozi/openhanako/releases/tag/v1.2.3",
-      JSON.stringify(texts[texts.length - 1]),
+      "链接在文件清单之前",
+      texts[texts.length - 3] === "完整更新日志：\nhttps://github.com/liliMozi/openhanako/releases/tag/v1.2.3",
+      JSON.stringify(texts.slice(-3)),
     );
     check("没有 Assets 标题条", !texts.some((text) => text.startsWith("【Assets")), JSON.stringify(texts));
 
