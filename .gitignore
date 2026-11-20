@@ -22,3 +22,6 @@ fake-data/
 
 # TMP/TEMP 未设时 os.tmpdir() 会返回 “undefined\temp”，脚本因此误建在这里
 undefined/
+
+# 打包产物
+*.tgz
