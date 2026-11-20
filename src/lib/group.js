@@ -18,17 +18,20 @@
 /** 提供方的服务名（宿主会给它铸成 app:<appId>/<name>）。 */
 export const SERVICE = "app:hanaonebot/call";
 
-/** 这一层用到的动作名。标准动作用 v12 的名字，扩展动作带 hana. 前缀（v12 扩展规则的建议）。 */
+/**
+ * 这一层用到的动作名。
+ * 标准动作裸名；扩展动作按归属分前缀：qq. 是 QQ 平台能力，hana. 是实现自己的机制。
+ */
 export const ACTIONS = {
   uploadStart: "hana.upload_group_file",
   uploadJob: "hana.get_upload_job",
   uploadCancel: "hana.cancel_upload",
   groupList: "get_group_list",
-  rootFiles: "hana.get_group_root_files",
-  filesInFolder: "hana.get_group_files_by_folder",
-  createFolder: "hana.create_group_file_folder",
+  rootFiles: "qq.get_group_root_files",
+  filesInFolder: "qq.get_group_files_by_folder",
+  createFolder: "qq.create_group_file_folder",
   sendMessage: "send_message",
-  sendForward: "hana.send_group_forward_msg",
+  sendForward: "qq.send_group_forward_msg",
 };
 
 /**
