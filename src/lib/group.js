@@ -18,17 +18,17 @@
 /** 提供方的服务名（宿主会给它铸成 app:<appId>/<name>）。 */
 export const SERVICE = "app:hanaonebot/call";
 
-/** 这一层用到的动作名。 */
+/** 这一层用到的动作名。标准动作用 v12 的名字，扩展动作带 hana. 前缀（v12 扩展规则的建议）。 */
 export const ACTIONS = {
-  uploadStart: "hana_upload_group_file",
-  uploadJob: "hana_get_upload_job",
-  uploadCancel: "hana_cancel_upload",
+  uploadStart: "hana.upload_group_file",
+  uploadJob: "hana.get_upload_job",
+  uploadCancel: "hana.cancel_upload",
   groupList: "get_group_list",
-  rootFiles: "get_group_root_files",
-  filesInFolder: "get_group_files_by_folder",
-  createFolder: "create_group_file_folder",
+  rootFiles: "hana.get_group_root_files",
+  filesInFolder: "hana.get_group_files_by_folder",
+  createFolder: "hana.create_group_file_folder",
   sendMessage: "send_message",
-  sendForward: "send_group_forward_msg",
+  sendForward: "hana.send_group_forward_msg",
 };
 
 /**
