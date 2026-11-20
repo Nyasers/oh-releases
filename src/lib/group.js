@@ -3,7 +3,7 @@
  *
  * 服务名 `app:hanaonebot/call`，payload 用 `method` 区分：`status` / `call` /
  * `actions` / `events`。发文件走 `call` + 动作名，动作名与语义沿用 OneBot 11：
- * 这里只用 `get_group_list` / `send_group_msg` / `upload_group_file`。
+ * 这里只用 `get_group_list` / `send_message` / `upload_group_file`。
  *
  * 上传为什么不用同步动作：宿主给 App 调本机服务的单次请求上限是 30 秒，而一个
  * 安装包传不完，同步调用必然在对端还没传完时就被切断。协议端因此另有两个任务式
@@ -27,7 +27,7 @@ export const ACTIONS = {
   rootFiles: "get_group_root_files",
   filesInFolder: "get_group_files_by_folder",
   createFolder: "create_group_file_folder",
-  sendMessage: "send_group_msg",
+  sendMessage: "send_message",
   sendForward: "send_group_forward_msg",
 };
 
@@ -275,7 +275,7 @@ export async function sendGroupText(sdk, groupId, text) {
   const result = await callAction(
     sdk,
     ACTIONS.sendMessage,
-    { group_id: Number(groupId), message: [{ type: "text", data: { text: content } }] },
+    { detail_type: "group", group_id: Number(groupId), message: [{ type: "text", data: { text: content } }] },
     20000,
   );
   if (!result.ok) return result;
