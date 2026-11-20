@@ -14,7 +14,7 @@
  * 这里的依赖全部由调用方注入（sdk、store、下载、日志），所以离线也能跑测试，
  * 不必连真实的 QQ。
  */
-import { describeAsset } from "./upstream.js";
+import { describeAsset, releaseUrl } from "./upstream.js";
 import { groupUploadEnabled } from "./settings.js";
 import {
   listGroupFiles,
@@ -60,6 +60,9 @@ const ARCHIVE_SUFFIXES = new Set(["zip", "tgz", "tar", "7z", "gz", "xz"]);
 
 /** 单个节点最多多少字。节点就是一整条消息，太长在手机客户端会被截断。 */
 const NODE_TEXT_MAX = 3000;
+
+/** 一条变更的概括最多多少字：卡片上只放一句，细节在 Release 页面里。 */
+const ITEM_BRIEF_MAX = 160;
 
 /** digest 里的文案是 { zh, en }；中文优先，认不出就用空串。 */
 function pickZh(value) {
@@ -114,39 +117,21 @@ function unixSeconds(iso) {
 }
 
 /**
- * 摘要拆成卡片上的预览行：按句号切开，每行不超过 48 字，最多三行。
- * 卡片上只能看到两三行，整段塞进去会在句子中间被截掉。
- */
-function previewLines(text, max = 3) {
-  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
-  if (!clean) return [];
-  const parts = clean.split(/(?<=[。；;！!？?])/).map((part) => part.trim()).filter(Boolean);
-  const lines = [];
-  let buffer = "";
-  for (const part of parts) {
-    if (buffer && (buffer + part).length > 48) {
-      lines.push(buffer);
-      buffer = "";
-      if (lines.length >= max) break;
-    }
-    buffer += part;
-  }
-  if (buffer && lines.length < max) lines.push(buffer);
-  return lines.slice(0, max);
-}
-
-/**
  * 把一个版本摊成合并转发的节点，也就是卡片页的纯文字版。
  *
  * 一条变更一个节点，就是卡片页的纯文字版：
- *   1. 每条变更：`[新功能] [重要] 标题` 一行，下面跟它的概括与补充说明
+ *   1. 每条变更：`[新功能] 标题` 一行，下面跟它的一句概括
  *   2. 最后是 Assets：**实际上传成功的那几份**，文件名 + 大小 + sha256
+ *   3. 末尾一行完整更新日志：这一版在 GitHub 上的 Release 页面
+ *
+ * 概括只取一条，不再拼补充说明：合并转发卡的节点在手机上一屏只放得下两三行，
+ * 细节留给 Release 页面。
  *
  * 顺序照 digest 给的原样，不按类型重排——卡片页就是这个顺序。
  *
  * 作者就是机器人自己：每个节点的 name 都写它的昵称，不拿这个字段做表述。手机端会拿
- * uin 去解析真实昵称，桌面端读 name——两边显示的本来就是同一个名字。版本号与发布日期
- * 由卡片自己带着，正文里不再重复。
+ * uin 去解析真实昵称，桌面端读 name——两边显示的本来就是同一个名字。版本号由卡片标题
+ * 带着，发布时间由卡片顶部带着，正文里两样都不重复。
  *
  * 每个节点的时间都写成这一版的发布时间，而不是转发的发送时间：这张卡讲的是那一版
  * 什么时候发的，不是我们什么时候补发的。
@@ -175,11 +160,12 @@ export function buildReleaseNodes({
     if (line) nodes.push({ name, uin, ...at, text: clampText(line, NODE_TEXT_MAX) });
   };
 
-  // ---- 开头先讲一句这版干了什么（发布日期与计数交给卡片自己，正文不重复）
+  // ---- 开头先讲一句这版干了什么
+  // 卡片顶部已经显示这一版的时间，正文里不再重复。
   const brief = pickZh(summary);
   if (brief) push(brief);
 
-  // ---- 一条变更一个节点：类型标签 + 条目标题，下面跟它的概括与细节
+  // ---- 一条变更一个节点：类型标签 + 条目标题，下面跟它的一句概括
   // 顺序照 digest 里给的来，不按类型重排——卡片页就是那个顺序。
   for (const item of list) {
     if (!item) continue;
@@ -187,11 +173,7 @@ export function buildReleaseNodes({
     const title = pickZh(item.title);
     const lines = ["[" + kindLabel + "]" + (title ? " " + title : "")];
     const itemBrief = pickZh(item.summary);
-    if (itemBrief) lines.push(itemBrief);
-    for (const detail of Array.isArray(item.details) ? item.details : []) {
-      const line = pickZh(detail);
-      if (line) lines.push(line);
-    }
+    if (itemBrief) lines.push(clampText(itemBrief, ITEM_BRIEF_MAX));
     push(lines.join("\n"));
   }
 
@@ -203,6 +185,11 @@ export function buildReleaseNodes({
     if (file.sha256) lines.push("sha256 " + file.sha256);
     push(lines.join("\n"));
   }
+
+  // ---- 收尾：这一版在 GitHub 上的页面。裸链接在 QQ 里会自动变成可点的蓝色链接，
+  // 放最后一行是为了让人读完摘要就知道点哪儿看全部细节。
+  const tagText = typeof tag === "string" ? tag.trim() : "";
+  if (tagText) push("完整更新日志：\n" + releaseUrl(tagText));
 
   return nodes;
 }
@@ -561,16 +548,23 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     });
     if (!nodes.length) return null;
 
-    // 卡片外观：标题写版本，中间一行写清这版从哪算起，底部是发布时间。
-    // 默认的「群聊的聊天记录」与「查看 N 条转发消息」在这种发版场景里什么也没说。
+    // 卡片外观分三块：标题写版本；中间三行写固定格式的信息；底部是入口文案。
+    // 中间每行都是长度可控的短句，因为正面会被客户端字体大小撑开；
+    // 手机端底部固定显示「聊天记录」，桌面端才显示这句「查看更新详情」。
     const label = typeof version.version === "string" ? version.version : version.tag;
-    const brief = version.summary?.zh ?? digest.summary?.zh ?? "";
     const previousTag = previousTagOf(version, detail);
-    const summaryLines = previewLines(brief);
+    const itemCount = Array.isArray(items) ? items.length : 0;
+    const published = formatPublished(digest.generatedAt);
+    const news = [];
+    if (itemCount > 0) {
+      news.push(previousTag ? "自 " + previousTag + " 起 " + itemCount + " 项更新" : "共 " + itemCount + " 项更新");
+    }
+    if (published) news.push("发布于 " + published);
+    if (uploaded.length > 0) news.push("群文件已上传 " + uploaded.length + " 个文件");
     const preview = {
       source: "HanaAgent " + label,
-      news: previousTag ? ["自" + previousTag + "以来的更新内容"] : summaryLines,
-      summary: formatPublished(digest.generatedAt) ?? "查看 " + nodes.length + " 条转发消息",
+      news: news.slice(0, 3),
+      summary: "查看更新详情",
     };
 
     if (self.uin > 0) {
