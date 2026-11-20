@@ -90,20 +90,6 @@ export function formatPublished(iso) {
   );
 }
 
-/** 字节数 → “525 MB”。与卡片页同一套 1024 进制。 */
-export function formatSize(bytes) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "";
-  const units = ["B", "KB", "MB", "GB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  const rounded = unit === 0 ? Math.round(value) : Math.round(value * 10) / 10;
-  return rounded + " " + units[unit];
-}
-
 /** ISO 时间 → unix 秒。合并转发的节点时间要的是秒，不是毫秒。 */
 /** 上一版的 tag：版本记录里没有就退回 digest 里那份。 */
 function previousTagOf(version, detail) {
@@ -121,7 +107,7 @@ function unixSeconds(iso) {
  *
  * 一条变更一个节点，就是卡片页的纯文字版：
  *   1. 每条变更：`[新功能] 标题` 一行，下面跟它的一句概括
- *   2. 最后是 Assets：**实际上传成功的那几份**，文件名 + 大小 + sha256
+ *   2. 最后是 Assets：**实际上传成功的那几份**，按 SHA256SUMS.txt 的格式列出
  *   3. 末尾一行完整更新日志：这一版在 GitHub 上的 Release 页面
  *
  * 概括只取一条，不再拼补充说明：合并转发卡的节点在手机上一屏只放得下两三行，
@@ -177,13 +163,11 @@ export function buildReleaseNodes({
     push(lines.join("\n"));
   }
 
-  // ---- 最后一节：Assets。只列真实传上去的那几份，每份一个节点给名字、大小、sha256
+  // ---- 最后一节：Assets。只列真实传上去的那几份，每份一个节点，一行按 SHA256SUMS.txt 的写法：
+  // hash 在前、文件名在后，两个空格分隔，能直接与群文件里的校验单对照。
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
   for (const file of uploaded) {
-    const size = formatSize(file.size);
-    const lines = [file.name + (size ? " (" + size + ")" : "")];
-    if (file.sha256) lines.push("sha256 " + file.sha256);
-    push(lines.join("\n"));
+    push(file.sha256 ? String(file.sha256) + "  " + file.name : file.name);
   }
 
   // ---- 收尾：这一版在 GitHub 上的页面。裸链接在 QQ 里会自动变成可点的蓝色链接，

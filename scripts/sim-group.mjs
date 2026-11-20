@@ -268,10 +268,22 @@ async function main() {
     check("第二条接着来", texts[2] === "[新功能] 图片标注\n发送前可以标注图片。", JSON.stringify(texts[2]));
     check("顺序照 digest 来", texts[3] === "[修复] 三处崩溃\n修了三处崩溃。", JSON.stringify(texts[3]));
 
-    check("Assets 只列真传上去的两份", texts.filter((text) => /^HanaAgent-/.test(text)).length === 2, JSON.stringify(texts));
-    check("文件一条带大小与 sha256", texts.includes("HanaAgent-Setup-1.2.3.exe (598 MB)\nsha256 " + "a".repeat(64)), JSON.stringify(texts));
+    check(
+      "Assets 按 SHA256SUMS 的格式一条一份",
+      texts.includes("a".repeat(64) + "  HanaAgent-Setup-1.2.3.exe") &&
+        texts.includes("b".repeat(64) + "  HanaAgent-1.2.3-macOS-arm64.zip"),
+      JSON.stringify(texts.filter((text) => text.includes("a".repeat(64)) || text.includes("b".repeat(64)))),
+    );
+    check("不写文件大小", !texts.some((text) => /\d+(\.\d+)? ?(MB|GB|KB)/.test(text)), JSON.stringify(texts));
     check("没传的 latest.yml 不出现", !texts.some((text) => text.includes("latest.yml")), JSON.stringify(texts));
-    check("Assets 在链接之前", /^HanaAgent-/.test(texts[texts.length - 2]) && /^HanaAgent-/.test(texts[texts.length - 3]), JSON.stringify(texts.slice(-3)));
+    const tail = texts.slice(-3);
+    check(
+      "文件清单在链接之前，链接在末尾",
+      tail[0].startsWith("a".repeat(64)) &&
+        tail[1].startsWith("b".repeat(64)) &&
+        tail[2].startsWith("完整更新日志："),
+      JSON.stringify(tail),
+    );
     check(
       "末尾是完整更新日志的链接",
       texts[texts.length - 1] === "完整更新日志：\nhttps://github.com/liliMozi/openhanako/releases/tag/v1.2.3",
@@ -430,7 +442,7 @@ async function main() {
     check("退成普通消息", out.announced?.kind === "text", JSON.stringify(out.announced));
     const messages = sentMessages(sdk);
     check("正文逐条发全了", messages.length >= 5, "实际 " + messages.length);
-    check("退路里也有 Assets", messages.some((text) => /^HanaAgent-Setup-1\.2\.3\.exe/.test(text)), JSON.stringify(messages.slice(-3)));
+    check("退路里也有 Assets", messages.some((text) => text.includes("HanaAgent-Setup-1.2.3.exe")), JSON.stringify(messages.slice(-3)));
   });
 
   await scenario("9. 指定的群文件夹：先换成 id 再传", async ({ store }) => {
@@ -623,7 +635,7 @@ async function main() {
     const forward = sdk.calls.find((call) => call.payload.action === "send_group_forward_msg");
     check("补齐时才发卡", Boolean(forward), "没有 send_group_forward_msg");
     const texts = (forward?.payload?.params?.messages ?? []).map((node) => node.data.content[0].data.text);
-    check("卡里列全两份", texts.some((text) => text.startsWith(EXE)) && texts.some((text) => text.startsWith(ZIP)), JSON.stringify(texts.slice(-4)));
+    check("卡里列全两份", texts.some((text) => text.includes(EXE)) && texts.some((text) => text.includes(ZIP)), JSON.stringify(texts.slice(-4)));
 
     // 再跑一遍：什么都不缺，也不再发卡。
     const before = sdk.calls.length;
