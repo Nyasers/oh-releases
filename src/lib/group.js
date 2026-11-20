@@ -148,7 +148,9 @@ export async function listGroups(sdk) {
  * 30 秒的桥撑不住，所以调用方应当先自己下好再指路径。
  */
 export async function startUpload(sdk, { groupId, file, name, folder }) {
-  const params = { group_id: Number(groupId), file };
+  // 字段名跟 HanaOneBot 的 v12 对齐：type + path / url，不再靠一个 file 字段猜
+  const remote = /^https?:\/\//i.test(String(file));
+  const params = { group_id: Number(groupId), type: remote ? "url" : "path", ...(remote ? { url: file } : { path: file }) };
   if (name) params.name = name;
   // folder 接受目录 id（/xxx）或名字；给名字时协议端自己反查，这里优先给 id。
   if (folder) params.folder = folder;
