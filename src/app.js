@@ -171,9 +171,6 @@ export default defineApp(async (sdk) => {
   const jobs = createJobs();
   const client = makeClient((url, init) => sdk.network.fetch(url, init));
 
-  /** 自动下载的串行链：新版本排队下一份，同一个时刻只有一份在跑。 */
-  let autoChain = Promise.resolve(null);
-
   /**
    * 三个"发了就不等"的宿主调用。
    *
@@ -643,15 +640,19 @@ export default defineApp(async (sdk) => {
   }
 
   /**
-   * 自动下载：新版本入库后，把用户勾过的附件逐份排队下载。
+   * 自动下载：新版本入库后，把用户勾过的附件一次全部入队。
    *
-   * 排队而不是丢弃——一次检查可能带来多个新版本、一个版本也可能勾了好几份，
-   * 丢弃就等于永远不下载它。串行也是硬要求：宿主给一个 App 的受管运行时并发
-   * 上限是 4，一次放多份出去会把后面的挤掉。
+   * 入队而不是丢弃：一次检查可能带来多个新版本、一个版本也可能勾了好几份，
+   * 丢弃就等于永远不下载它。
+   *
+   * 不排成一条链：每份各自 enqueue，跟手动点「全部下载」走的是同一条路。带宽
+   * 的闸门是常驻服务里的连接池，池里的总连接数由所有任务共用，并发几份不会
+   * 多占额度，只是把同一份额度摊开。排成链反而会空转：单份的连接需求小于总额
+   * 度时（小附件只要 2 到 4 条），剩下的额度没人用。
    *
    * 单份失败会退避重试几次：自动下载本就是在用户不在场时跑的，一次网络抖动就
    * 放弃，用户只能等到下个版本或自己去手动点。但碰上内容对不上 sha256、附件
-   * 不存在这类硬失败就不重试——重多少次都是同一个结果。
+   * 不存在这类硬失败就不重试，重多少次都是同一个结果。
    */
 
   /** 自动下载的尝试次数（含首次）。首次之外最多再试 3 次。 */
@@ -668,9 +669,8 @@ export default defineApp(async (sdk) => {
   /**
    * 下完一份。返回首次的结果，失败的重试交给后台。
    *
-   * 为什么不在主链里等：退避总时长可能十几分钟，而主链是串行的——一份卡在
-   * 重试里，同一版本的另一份（甚至下个版本）就都下不了。重试本来就不需要
-   * 跟谁抢位置，放后台单跑更合理。
+   * 重试不跟着批次等：退避总时长可能十几分钟，等它就等于把这一批的收尾拖住。
+   * 重试不抢谁的位置，自己在后台等时间到就行。
    */
   async function downloadWithRetry({ tag, name }) {
     markPending(tag, name, { attempts: 0, nextAt: 0 });
@@ -907,24 +907,20 @@ export default defineApp(async (sdk) => {
     const selected = pickSelectedAssets(version.assets, currentSettings().autoDownloadSuffixes);
     if (!selected.length) return Promise.resolve({ skipped: "no-selected-asset" });
 
-    // 先把整批记进待办：中途 App 重载，还没排到的那几份也不会丢。
+    // 先把整批记进待办：中途 App 重载，还没落地的那几份也不会丢。
     for (const asset of selected) markPending(version.tag, asset.name, { attempts: 0, nextAt: 0 });
 
-    let chain = Promise.resolve([]);
-    const results = [];
-    for (const asset of selected) {
-      const queued = chain.then(async () => {
+    // 一次全部发出去：每份各自入队、各自重试，互不牵连。一份抛错只影响它自己，
+    // 不能让 Promise.all 把整批变成拒绝。
+    const runs = selected.map(async (asset) => {
+      try {
         const outcome = await downloadWithRetry({ tag: version.tag, name: asset.name });
-        results.push({ tag: version.tag, name: asset.name, ...outcome });
-        return outcome;
-      });
-      // 链上留一个已处理的副本：一份失败不该让后面那几份直接拒掉。
-      chain = queued.catch(() => null);
-    }
-    // 外层也接上全局串行链：多版本连着来的时候，版本间也不该抢运行时。
-    const all = autoChain.then(() => chain);
-    autoChain = all.catch(() => null);
-    return all.then(() => {
+        return { tag: version.tag, name: asset.name, ...outcome };
+      } catch (error) {
+        return { tag: version.tag, name: asset.name, ok: false, attempts: 1, error: messageOf(error) };
+      }
+    });
+    return Promise.all(runs).then((results) => {
       // 会重试的那些已经交给后台，这里只报“当场就失败且不值得重试”的。
       const failed = results.filter((item) => !item.ok && !item.retrying);
       if (failed.length) {
