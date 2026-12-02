@@ -153,7 +153,7 @@ function startMirror({ body, mode = "range", abortOnce = false }) {
 async function main() {
   const workRoot = pickWorkRoot();
 
-  const SIZE = 256 * 1024; // 256 KiB：够切成 4 片，又不至于让测试变慢
+  const SIZE = 1024 * 1024; // 1 MiB：4 连接按片长下限 256 KiB 刚好切成 4 片
   const BODY = makeBody(SIZE);
   const SHA = sha256(BODY);
 
