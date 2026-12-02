@@ -700,43 +700,38 @@ async function main() {
     check("换群会再发一张卡", third.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
   });
 
-  await scenario("13b. 传哪些文件看实际下载，不看后缀", async ({ store }) => {
-    const sdk = makeSdk();
-    const downloaded = new Set(["HanaAgent-Setup-1.2.3.exe"]);
-    const out = await createGroupPusher({
-      sdk,
-      store,
-      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
-      isDownloaded: ({ name }) => downloaded.has(name),
-    }).pushVersion(VERSION, { source: "auto" });
-    check("只传下载完成的那一份", out.uploaded.length === 1 && out.uploaded[0].endsWith(".exe"), JSON.stringify(out.uploaded));
-
-    // 一份都没下到本地：什么都不传，也不发卡。
-    const quietSdk = makeSdk();
-    const quiet = await createGroupPusher({
-      sdk: quietSdk,
-      store,
-      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
-      isDownloaded: () => false,
-    }).pushVersion(VERSION, { source: "manual", force: true });
-    check("没下载就不传", quiet.skipped === "nothing-downloaded", JSON.stringify(quiet));
-    check("没传也就不发卡", !quietSdk.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
-
-    // 配了下载清单但还没下完：整批先不发，等下完再发。
+  await scenario("13b. 落地一份就传一份，不等整批", async ({ store }) => {
+    // 清单里两份，只有 exe 落得了地：那份先传，另一份记失败，整版不齐就不发卡。
     const partialSdk = makeSdk();
     const partial = await createGroupPusher({
       sdk: partialSdk,
       store,
       getSettings: () => ({ ...settingsWithGroup(), autoDownloadSuffixes: ["exe", "zip"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
-      isDownloaded: ({ name }) => name.endsWith(".exe"),
+      ensureLocalFile: async ({ name }) =>
+        name.endsWith(".exe") ? { ok: true, path: "D:/dl/" + name } : { ok: false, message: "还没下完" },
     }).pushVersion(VERSION, { source: "auto" });
-    check("下完之前整批不发", partial.skipped === "waiting-download", JSON.stringify(partial));
-    check("缺的那份写清楚", Array.isArray(partial.missing) && partial.missing.length === 1, JSON.stringify(partial.missing));
-    check("一个文件也没传", !partialSdk.calls.some((call) => call.payload.action === "hana.upload_group_file"));
-    check("也没发卡", !partialSdk.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
+    check(
+      "落地的那份先传",
+      partial.uploaded.length === 1 && partial.uploaded[0].endsWith(".exe"),
+      JSON.stringify(partial.uploaded),
+    );
+    check(
+      "没落地的那份记成失败",
+      partial.failed.length === 1 && partial.failed[0].name.endsWith(".zip"),
+      JSON.stringify(partial.failed),
+    );
+    check("整版不齐就不发文件卡", !filesCardOf(partialSdk));
+
+    // 两份都落不了地：什么都不传，也不发卡。
+    const quietSdk = makeSdk();
+    const quiet = await createGroupPusher({
+      sdk: quietSdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
+      ensureLocalFile: async () => ({ ok: false, message: "还没下完" }),
+    }).pushVersion(VERSION, { source: "manual", force: true });
+    check("没本地文件就不传", quiet.uploaded.length === 0 && quiet.ok === false, JSON.stringify(quiet));
+    check("也没发文件卡", !filesCardOf(quietSdk));
   });
 
   await scenario("13c. 最后一份补齐时才发卡，补传不重传", async ({ store }) => {

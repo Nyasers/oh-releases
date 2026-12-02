@@ -569,11 +569,6 @@ export default defineApp(async (sdk) => {
     store,
     getSettings: currentSettings,
     ensureLocalFile,
-    // 传哪些文件看实际下载了什么：下载完成的才算，不能靠后缀猜。
-    isDownloaded: ({ tag, name }) =>
-      jobs.listDownloads().some(
-        (row) => row.key === downloadKey(tag, name) && row.state === "completed" && Boolean(row.path),
-      ),
     onEvent: (type, payload) => emitEvent(type, payload),
     log: logWarn,
   });
@@ -1021,25 +1016,27 @@ export default defineApp(async (sdk) => {
         version: version.version,
         source,
       });
-      // 发群拆两步：摘要卡一检测到就先发（pushVersion 一进来就发它），文件卡要等
-      // 下载、上传完。所以先调一次 pushVersion——这一下多半是 waiting-download，
-      // 只把摘要卡发出去；自动下载完之后 nudgeGroupPush 会再调一次，那时才传文件、
-      // 发文件卡。失败不响这一轮检查：版本已经入库了，群那边下一轮或手动重试都行。
-      if (groupUploadEnabled(currentSettings())) {
-        try {
-          const pushed = await groupPush.pushVersion(version, { source: "auto" });
-          if (pushed && pushed.skipped === "waiting-download") {
-            logInfo("oh-releases 发群再等等：还有 " + (pushed.missing ?? []).length + " 份没下完");
+      // 下载与上传并行：下载一次全部入队，发群那边自己去等每份落地，落地一份
+      // 就传一份。发卡仍旧等整版进群，不等的是“开始传”这一刻。
+      const downloading =
+        currentSettings().autoDownloadSuffixes.length > 0
+          ? autoDownload(version)
+          : Promise.resolve(null);
+      try {
+        if (groupUploadEnabled(currentSettings())) {
+          try {
+            const pushed = await groupPush.pushVersion(version, { source: "auto" });
+            if (pushed && pushed.ok === false && pushed.code !== "GROUP_DISABLED") {
+              logWarn("oh-releases 发到群没完成：" + JSON.stringify(pushed.failed ?? pushed.code));
+            }
+          } catch (error) {
+            logWarn("oh-releases 发到群失败：" + messageOf(error));
           }
-          if (pushed && pushed.ok === false && pushed.code !== "GROUP_DISABLED") {
-            logWarn("oh-releases 发到群没完成：" + JSON.stringify(pushed.failed ?? pushed.code));
-          }
-        } catch (error) {
-          logWarn("oh-releases 发到群失败：" + messageOf(error));
         }
-      }
-      if (currentSettings().autoDownloadSuffixes.length > 0) {
-        await autoDownload(version);
+        // 这一轮检查结束前把下载收尾，下一轮开始时不会还挂着一批在跑。
+        await downloading;
+      } catch (error) {
+        logWarn("oh-releases 自动下载链失败：" + messageOf(error));
       }
     }
 
@@ -1898,14 +1895,15 @@ export default defineApp(async (sdk) => {
           return c.json({ ok: true, started: true, tag, part: "files", groupId: settings.group.id });
         }
 
-        // 不带 name：补一次整版。先把手动勾过的文件补齐，再把已落地的传上去。
+        // 不带 name：补一次整版。下载与上传并行，落地一份传一份。
         if (!name) {
           void (async () => {
-            try {
-              if (currentSettings().autoDownloadSuffixes.length > 0) await autoDownload(version);
-            } catch (error) {
-              logWarn("oh-releases 手动发版前补下载失败：" + messageOf(error));
-            }
+            const downloading =
+              currentSettings().autoDownloadSuffixes.length > 0
+                ? autoDownload(version).catch((error) => {
+                    logWarn("oh-releases 手动发版前补下载失败：" + messageOf(error));
+                  })
+                : Promise.resolve(null);
             await groupPush.pushVersion(
               {
                 tag,
@@ -1916,6 +1914,7 @@ export default defineApp(async (sdk) => {
               // force 在这一路的意思是“卡也重发一张”：文件仍然去重，不重传。
               { source: "manual", force: true },
             );
+            await downloading;
           })().catch((error) => logWarn("oh-releases 手动发版本失败：" + messageOf(error)));
           return c.json({ ok: true, started: true, tag, groupId: settings.group.id });
         }
