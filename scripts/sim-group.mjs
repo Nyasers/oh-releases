@@ -272,6 +272,36 @@ function sentMessages(sdk) {
     .map((call) => call.payload.params.message?.[0]?.data?.text ?? "");
 }
 
+/** 所有合并转发调用。 */
+function forwardsOf(sdk) {
+  return sdk.calls.filter((call) => call.payload.action === "qq.send_group_forward_msg");
+}
+
+/** 一条转发的所有文本节点。 */
+function textsOf(call) {
+  return (call?.payload?.params?.messages ?? [])
+    .map((node) => node.data.content?.[0]?.data?.text)
+    .filter((text) => typeof text === "string");
+}
+
+/** 摘要卡：带「完整更新日志」链接的那张。 */
+function summaryCardOf(sdk) {
+  return forwardsOf(sdk).find((call) => textsOf(call).some((text) => text.includes("完整更新日志："))) ?? null;
+}
+
+/** 文件卡：节点里有 file 段或附了 SHA256SUMS 的那张。 */
+function filesCardOf(sdk) {
+  return (
+    forwardsOf(sdk).find((call) => {
+      const nodes = call.payload?.params?.messages ?? [];
+      return (
+        nodes.some((node) => node.data.content?.[0]?.type === "file") ||
+        textsOf(call).some((text) => text.startsWith("SHA256SUMS"))
+      );
+    }) ?? null
+  );
+}
+
 async function scenario(name, fn) {
   console.log("\n" + name);
   const ctx = tempStore();
@@ -308,12 +338,11 @@ async function main() {
     const forward = sdk.calls.find((call) => call.payload.action === "qq.send_group_forward_msg");
     check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
     const preview = forward?.payload?.params?.preview ?? {};
+    const filesCard = filesCardOf(sdk);
+    const filesPreview = filesCard?.payload?.params?.preview ?? {};
     check("卡片标题是版本号", preview.source === "HanaAgent 1.2.3", JSON.stringify(preview));
-    check(
-      "预览行写条数、文件数",
-      JSON.stringify(preview.news) === JSON.stringify(["共 3 项更新", "群文件已上传 2 个文件"]),
-      JSON.stringify(preview.news),
-    );
+    check("摘要卡写条数", JSON.stringify(preview.news) === JSON.stringify(["共 3 项更新"]), JSON.stringify(preview.news));
+    check("文件卡写文件数", JSON.stringify(filesPreview.news) === JSON.stringify(["群文件已上传 2 个文件"]), JSON.stringify(filesPreview.news));
     check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
     const nodes = forward?.payload?.params?.messages ?? [];
     const texts = nodes.map((node) => node.data.content[0].data.text);
@@ -335,32 +364,27 @@ async function main() {
     check("第二条接着来", texts[2] === "[新功能] 图片标注\n发送前可以标注图片。", JSON.stringify(texts[2]));
     check("顺序照 digest 来", texts[3] === "[修复] 三处崩溃\n修了三处崩溃。", JSON.stringify(texts[3]));
 
+    const filesTexts = textsOf(filesCard);
+    const sumsText = filesTexts.find((text) => text.startsWith("SHA256SUMS")) ?? "";
     check(
       "Assets 按 SHA256SUMS 的格式一条一份",
-      texts.includes("a".repeat(64) + "  HanaAgent-Setup-1.2.3.exe") &&
-        texts.includes("b".repeat(64) + "  HanaAgent-1.2.3-macOS-arm64.zip"),
-      JSON.stringify(texts.filter((text) => text.includes("a".repeat(64)) || text.includes("b".repeat(64)))),
+      sumsText.includes("a".repeat(64) + "  HanaAgent-Setup-1.2.3.exe") &&
+        sumsText.includes("b".repeat(64) + "  HanaAgent-1.2.3-macOS-arm64.zip"),
+      sumsText,
     );
     check("不写文件大小", !texts.some((text) => /\d+(\.\d+)? ?(MB|GB|KB)/.test(text)), JSON.stringify(texts));
     check("没传的 latest.yml 不出现", !texts.some((text) => text.includes("latest.yml")), JSON.stringify(texts));
-    const tail = texts.slice(-3);
     check(
-      "链接之后是文件清单",
-      tail[0].startsWith("完整更新日志：") &&
-        tail[1].startsWith("a".repeat(64)) &&
-        tail[2].startsWith("b".repeat(64)),
-      JSON.stringify(tail),
+      "摘要卡最后是链接",
+      texts[texts.length - 1] === "完整更新日志：\nhttps://github.com/liliMozi/openhanako/releases/tag/v1.2.3",
+      JSON.stringify(texts.slice(-2)),
     );
-    check(
-      "链接在文件清单之前",
-      texts[texts.length - 3] === "完整更新日志：\nhttps://github.com/liliMozi/openhanako/releases/tag/v1.2.3",
-      JSON.stringify(texts.slice(-3)),
-    );
+    check("文件卡带 SHA256SUMS", sumsText.startsWith("SHA256SUMS"), sumsText.slice(0, 40));
     check("没有 Assets 标题条", !texts.some((text) => text.startsWith("【Assets")), JSON.stringify(texts));
 
     const lastUploadJob = sdk.calls.map((call) => call.payload.action).lastIndexOf("hana.get_upload_job");
-    const forwardAt = sdk.calls.findIndex((call) => call.payload.action === "qq.send_group_forward_msg");
-    check("转发在上传全部结束之后", forwardAt > lastUploadJob, forwardAt + " vs " + lastUploadJob);
+    const filesCardAt = sdk.calls.findIndex((call) => call === filesCard);
+    check("文件卡在上传全部结束之后", filesCardAt > lastUploadJob, filesCardAt + " vs " + lastUploadJob);
     check("推了进度事件", events.some((e) => e.payload.state === "uploading") && events.some((e) => e.payload.state === "done"));
   });
 
@@ -424,7 +448,7 @@ async function main() {
     check("整体失败", out.ok === false);
     const rows = store.listGroupUploadsForTag("v1.2.3");
     check("两行都记失败", rows.length === 2 && rows.every((row) => row.state === "failed"), JSON.stringify(rows));
-    check("没有发转发", !sdk.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
+    check("没有发文件卡", !filesCardOf(sdk), "上传被拒就不该有文件卡");
   });
 
   await scenario("4. 轮询抖动：两次查询失败后照旧成功", async ({ store }) => {
@@ -597,11 +621,12 @@ async function main() {
     const preview = forward?.payload?.params?.preview ?? {};
     check("卡片标题是版本号", preview.source === "HanaAgent 1.2.3", preview.source);
     check(
-      "正面四行固定信息",
-      JSON.stringify(preview.news) ===
-        JSON.stringify(["自 v1.2.2 起 3 项更新", "发布于 2026-11-07 16:44", "群文件已上传 1 个文件"]),
+      "摘要卡正面写条数与日期",
+      JSON.stringify(preview.news) === JSON.stringify(["自 v1.2.2 起 3 项更新", "发布于 2026-11-07 16:44"]),
       JSON.stringify(preview.news),
     );
+    const filesPreview = filesCardOf(sdk)?.payload?.params?.preview ?? {};
+    check("文件卡写文件数", JSON.stringify(filesPreview.news) === JSON.stringify(["群文件已上传 1 个文件"]), JSON.stringify(filesPreview.news));
     check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
     check(
       "正文第一条不再重复日期",
@@ -718,10 +743,10 @@ async function main() {
 
     check("只补了缺的那一份", out.uploaded.length === 1 && out.uploaded[0] === ZIP, JSON.stringify(out.uploaded));
     check("已传的那份没重传", out.results.some((item) => item.skipped === "already-uploaded"), JSON.stringify(out.results));
-    const forward = sdk.calls.find((call) => call.payload.action === "qq.send_group_forward_msg");
-    check("补齐时才发卡", Boolean(forward), "没有 send_group_forward_msg");
-    const texts = (forward?.payload?.params?.messages ?? []).map((node) => node.data.content[0].data.text);
-    check("卡里列全两份", texts.some((text) => text.includes(EXE)) && texts.some((text) => text.includes(ZIP)), JSON.stringify(texts.slice(-4)));
+    const filesCard = filesCardOf(sdk);
+    check("补齐时才发文件卡", Boolean(filesCard), "没有文件卡");
+    const cardTexts = textsOf(filesCard);
+    check("文件卡里列全两份", cardTexts.some((text) => text.includes(EXE)) && cardTexts.some((text) => text.includes(ZIP)), JSON.stringify(cardTexts));
 
     // 再跑一遍：什么都不缺，也不再发卡。
     const before = sdk.calls.length;
@@ -777,8 +802,8 @@ async function main() {
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("整体成功", out.ok === true, JSON.stringify(out.failed));
-    const forward = sdk.calls.find((call) => call.payload.action === "qq.send_group_forward_msg");
-    check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
+    const forward = filesCardOf(sdk);
+    check("发了文件卡", Boolean(forward), "没有文件卡");
     const nodes = forward?.payload?.params?.messages ?? [];
     const fileNodes = nodes.filter((node) => node.data.content?.[0]?.type === "file");
     check("两份文件都成了文件条目", fileNodes.length === 2, JSON.stringify(nodes.map((node) => node.data.content?.[0]?.type)));
@@ -792,10 +817,8 @@ async function main() {
     check("file_id 来自上传结果", typeof exe.file_id === "string" && exe.file_id.startsWith("FILE-"), String(exe.file_id));
     check("md5 来自上传结果", exe.md5 === "d41d8cd98f00b204e9800998ecf8427e", String(exe.md5));
     check("size 来自资产", exe.size === 598 * 1024 * 1024, String(exe.size));
-    const texts = nodes
-      .filter((node) => node.data.content?.[0]?.type === "text")
-      .map((node) => node.data.content[0].data.text);
-    check("摘要与变更仍是文本节点", texts[0] === "修了三处崩溃，换了新图标。", JSON.stringify(texts.slice(0, 2)));
+    const summaryTexts = textsOf(summaryCardOf(sdk));
+    check("摘要与变更仍在摘要卡", summaryTexts[0] === "修了三处崩溃，换了新图标。", JSON.stringify(summaryTexts.slice(0, 2)));
   });
 
   await scenario("16. 跳过（秒传）的文件也从列表补 md5，仍进文件段", async ({ store }) => {
@@ -810,8 +833,8 @@ async function main() {
     }).pushVersion({ ...VERSION, tag: "v9.9.8" }, { source: "auto" });
     check("两份都跳过", out.uploaded.length === 0 && out.results.every((i) => i.skipped === "already-uploaded"), JSON.stringify(out.results));
     check("跳过的也带 md5", out.results.every((i) => typeof i.md5 === "string" && i.md5.length === 32), JSON.stringify(out.results.map((i) => i.md5)));
-    const forward = sdk.calls.find((c) => c.payload.action === "qq.send_group_forward_msg");
-    check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
+    const forward = filesCardOf(sdk);
+    check("发了文件卡", Boolean(forward), "没有文件卡");
     const nodes = forward?.payload?.params?.messages ?? [];
     const fileNodes = nodes.filter((n) => n.data.content?.[0]?.type === "file");
     check("跳过的两份仍是文件条目", fileNodes.length === 2, JSON.stringify(nodes.map((n) => n.data.content?.[0]?.type)));

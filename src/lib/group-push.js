@@ -122,14 +122,12 @@ function unixSeconds(iso) {
  * 每个节点的时间都写成这一版的发布时间，而不是转发的发送时间：这张卡讲的是那一版
  * 什么时候发的，不是我们什么时候补发的。
  */
-export function buildReleaseNodes({
+export function buildSummaryNodes({
   tag,
   version,
   publishedAt,
-  previousTag,
   summary,
   items,
-  files,
   senderName,
   senderUin,
 }) {
@@ -168,9 +166,23 @@ export function buildReleaseNodes({
   const tagText = typeof tag === "string" ? tag.trim() : "";
   if (tagText) push("完整更新日志：\n" + releaseUrl(tagText));
 
-  // ---- 最后一节：Assets。只列真实传上去的那几份。
-  // 有 file_id 与 md5 的，节点里放文件本体（合并转发里就是可点开下载的文件条目），
-  // 正文留一行 SHA256SUMS 当退路与校验；缺这两样的退回纯文字。
+  return nodes;
+}
+
+/**
+ * 文件卡：只放安装包本体。
+ *
+ * 有 file_id 与 md5 的，节点里放文件本体（合并转发里就是可点开下载的文件条目），
+ * 正文留一行 SHA256SUMS 当退路与校验；缺这两样的退回纯文字。
+ * 摘要与变更不在这里重复，那是摘要卡的事。
+ */
+export function buildFileNodes({ publishedAt, files, senderName, senderUin }) {
+  const uin = Number(senderUin) || 0;
+  const name = String(senderName ?? "HanaAgent").slice(0, 40);
+  const nodes = [];
+  // 节点时间同样用这一版的发布时间。
+  const stamp = unixSeconds(publishedAt);
+  const at = stamp ? { time: stamp } : {};
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
   for (const file of uploaded) {
     const line = file.sha256 ? String(file.sha256) + "  " + file.name : file.name;
@@ -184,9 +196,15 @@ export function buildReleaseNodes({
       });
       continue;
     }
-    push(line);
+    nodes.push({ name, uin, ...at, text: clampText(line, NODE_TEXT_MAX) });
   }
-
+  // CHECKSUMS：把 SHA256SUMS 一并带上。文件条目负责下载，这一节负责核对。
+  const sums = uploaded
+    .filter((file) => typeof file.sha256 === "string" && file.sha256)
+    .map((file) => String(file.sha256) + "  " + file.name);
+  if (sums.length) {
+    nodes.push({ name, uin, ...at, text: clampText("SHA256SUMS\n" + sums.join("\n"), NODE_TEXT_MAX) });
+  }
   return nodes;
 }
 
@@ -527,18 +545,80 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
    *
    * 拿不到自己的 uin、或转发被拒时退成普通消息，不让这一轮悄无声息。
    */
-  async function announce({ version, group, files, meta }) {
+  /**
+   * 摘要卡：这一版改了什么。检测到更新就先发它，不等人把文件传完。
+   *
+   * 一版只发一次（group_summary 记账），force 才重发。拿不到 uin 或转发被拒时
+   * 退成逐条正文。
+   */
+  async function announceSummary(version, { group, force = false } = {}) {
+    const key = "group_summary:" + group.id + ":" + version.tag;
+    // 摘要卡一版只发一次：它是「检测到更新」的卡，不跟着 force 重发。
+    if (store.getState(key, null) === "1") return { ok: true, skipped: "already-summarized" };
+
     const detail = store.getVersion(version.tag);
     const digest = detail?.digest ?? {};
-    const assets = Array.isArray(detail?.assets) && detail.assets.length > 0 ? detail.assets : version.assets ?? [];
     const items = Array.isArray(version.items)
       ? version.items
       : Array.isArray(digest.items)
         ? digest.items
         : [];
+    const previousTag = previousTagOf(version, detail);
+    const self = await resolveSelf();
+    const nodes = buildSummaryNodes({
+      tag: version.tag,
+      version: typeof version.version === "string" ? version.version : null,
+      publishedAt: digest.generatedAt ?? null,
+      summary: version.summary?.zh ?? digest.summary?.zh ?? "",
+      items,
+      senderName: self.nickname,
+      senderUin: self.uin,
+    });
+    if (!nodes.length) return null;
+
+    const label = typeof version.version === "string" ? version.version : version.tag;
+    const itemCount = Array.isArray(items) ? items.length : 0;
+    const published = formatPublished(digest.generatedAt);
+    const news = [];
+    if (itemCount > 0) {
+      news.push(previousTag ? "自 " + previousTag + " 起 " + itemCount + " 项更新" : "共 " + itemCount + " 项更新");
+    }
+    if (published) news.push("发布于 " + published);
+    const preview = { source: "HanaAgent " + label, news: news.slice(0, 3), summary: "查看更新详情" };
+
+    if (self.uin > 0) {
+      const sent = await sendGroupForward(sdk, group.id, nodes, preview);
+      if (sent.ok) {
+        store.setState(key, "1");
+        return { ok: true, kind: "forward", resId: sent.resId ?? null, nodes: nodes.length };
+      }
+      warn("摘要卡没发出去，退成普通消息：" + (sent.message ?? sent.code ?? "未知错误"));
+    }
+
+    let done = 0;
+    for (const node of nodes) {
+      const result = await sendGroupText(sdk, group.id, node.text);
+      if (!result.ok) {
+        return { ok: false, code: result.code ?? "SEND_FAILED", message: result.message ?? "摘要卡没发出去", sent: done, total: nodes.length };
+      }
+      done += 1;
+      if (done < nodes.length) await sleep(900);
+    }
+    if (done > 0) store.setState(key, "1");
+    return { ok: true, kind: "text", messages: done };
+  }
+
+  /**
+   * 文件卡：这一版的安装包。传完了再发，文件条目可点开下载，末尾附 SHA256SUMS。
+   *
+   * 清单以群文件列表为准：这一轮可能一份没传（早就传过），也可能部分失败。
+   * 跳过的那份从列表拿 file_id/md5，仍然进文件条目。
+   */
+  async function announceFiles({ version, group, files, meta }) {
+    const detail = store.getVersion(version.tag);
+    const digest = detail?.digest ?? {};
+    const assets = Array.isArray(detail?.assets) && detail.assets.length > 0 ? detail.assets : version.assets ?? [];
     const byName = new Map(assets.map((asset) => [asset.name, asset]));
-    // 清单要对应群里真实存在的那几份：这一轮可能一份没传（早就传过），
-    // 也可能部分失败，所以以群文件列表为准，本轮上传只用来定候选范围。
     const wanted = (Array.isArray(files) ? files : []).filter((name) => typeof name === "string" && name);
     const pool = wanted.length ? wanted : assets.map((asset) => asset.name).filter(Boolean);
     const remote = await remoteNames(group, { fresh: true });
@@ -565,45 +645,27 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     });
 
     const self = await resolveSelf();
-    const nodes = buildReleaseNodes({
-      tag: version.tag,
-      version: typeof version.version === "string" ? version.version : null,
+    const nodes = buildFileNodes({
       publishedAt: digest.generatedAt ?? null,
-      previousTag: previousTagOf(version, detail),
-      summary: version.summary?.zh ?? digest.summary?.zh ?? "",
-      items,
       files: uploaded,
       senderName: self.nickname,
       senderUin: self.uin,
     });
     if (!nodes.length) return null;
 
-    // 卡片外观分三块：标题写版本；中间三行写固定格式的信息；底部是入口文案。
-    // 中间每行都是长度可控的短句，因为正面会被客户端字体大小撑开；
-    // 手机端底部固定显示「聊天记录」，桌面端才显示这句「查看更新详情」。
     const label = typeof version.version === "string" ? version.version : version.tag;
-    const previousTag = previousTagOf(version, detail);
-    const itemCount = Array.isArray(items) ? items.length : 0;
-    const published = formatPublished(digest.generatedAt);
-    const news = [];
-    if (itemCount > 0) {
-      news.push(previousTag ? "自 " + previousTag + " 起 " + itemCount + " 项更新" : "共 " + itemCount + " 项更新");
-    }
-    if (published) news.push("发布于 " + published);
-    if (uploaded.length > 0) news.push("群文件已上传 " + uploaded.length + " 个文件");
     const preview = {
       source: "HanaAgent " + label,
-      news: news.slice(0, 3),
-      summary: "查看更新详情",
+      news: uploaded.length > 0 ? ["群文件已上传 " + uploaded.length + " 个文件"] : [],
+      summary: "点开下载",
     };
 
     if (self.uin > 0) {
       const sent = await sendGroupForward(sdk, group.id, nodes, preview);
       if (sent.ok) return { ok: true, kind: "forward", resId: sent.resId ?? null, nodes: nodes.length };
-      warn("合并转发没发出去，退成普通消息：" + (sent.message ?? sent.code ?? "未知错误"));
+      warn("文件卡没发出去，退成普通消息：" + (sent.message ?? sent.code ?? "未知错误"));
     }
 
-    // 退路：逐条发正文。内容一样，只是没有那层卡片。
     let done = 0;
     for (const node of nodes) {
       const result = await sendGroupText(sdk, group.id, node.text);
@@ -636,6 +698,16 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     if (!enabled) return { ok: false, code: "GROUP_DISABLED", tag: version?.tag ?? null };
     if (!version || typeof version.tag !== "string" || !version.tag) {
       return { ok: false, code: "TAG_REQUIRED", message: "缺少版本" };
+    }
+
+    // 摘要卡：一检测到就先发，不等文件下载、上传。一版只发一次，force 才重发。
+    let summary = null;
+    if (group.announce !== false) {
+      try {
+        summary = await announceSummary(version, { group, force });
+      } catch (error) {
+        warn("摘要卡没发出去：" + (error && error.message ? error.message : String(error)));
+      }
     }
     const all = (Array.isArray(version.assets) ? version.assets : []).filter(
       (asset) => asset && typeof asset.name === "string" && asset.name,
@@ -695,7 +767,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
           meta.set(item.name, { file_id: item.fileId, md5: item.md5 ?? null, size: item.fileSize ?? null });
         }
       }
-      announced = await announce({
+      announced = await announceFiles({
         version,
         group,
         files: complete === true ? names : uploaded.map((item) => item.name),
@@ -713,6 +785,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
       groupId: group.id,
       uploaded: uploaded.map((item) => item.name),
       failed: failed.map((item) => ({ name: item.name, message: item.message })),
+      summary,
       announced,
       results,
     };

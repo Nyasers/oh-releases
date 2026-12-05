@@ -1025,11 +1025,10 @@ export default defineApp(async (sdk) => {
         version: version.version,
         source,
       });
-      if (currentSettings().autoDownloadSuffixes.length > 0) {
-        await autoDownload(version);
-      }
-      // 发到群放在自动下载之后：它要的本地文件正是那一步下的，顺手复用。
-      // 失败不响这一轮检查：版本已经入库了，群那边的事下一轮或手动重试都行。
+      // 发群拆两步：摘要卡一检测到就先发（pushVersion 一进来就发它），文件卡要等
+      // 下载、上传完。所以先调一次 pushVersion——这一下多半是 waiting-download，
+      // 只把摘要卡发出去；自动下载完之后 nudgeGroupPush 会再调一次，那时才传文件、
+      // 发文件卡。失败不响这一轮检查：版本已经入库了，群那边下一轮或手动重试都行。
       if (groupUploadEnabled(currentSettings())) {
         try {
           const pushed = await groupPush.pushVersion(version, { source: "auto" });
@@ -1042,6 +1041,9 @@ export default defineApp(async (sdk) => {
         } catch (error) {
           logWarn("oh-releases 发到群失败：" + messageOf(error));
         }
+      }
+      if (currentSettings().autoDownloadSuffixes.length > 0) {
+        await autoDownload(version);
       }
     }
 
