@@ -1871,6 +1871,32 @@ export default defineApp(async (sdk) => {
         const version = store.getVersion(tag);
         if (!version) return fail(c, 404, "VERSION_NOT_FOUND", "库里没有版本 " + tag);
 
+        // 手动发可以只发一张卡：摘要卡（不传文件）或文件卡（传完再发）。
+        const part = typeof body.part === "string" ? body.part.trim() : "";
+        if (part === "summary") {
+          void groupPush
+            .announceSummary(
+              { tag, version: version.digest?.version ?? null, summary: version.digest?.summary ?? null },
+              { force: true },
+            )
+            .catch((error) => logWarn("oh-releases 手动发摘要卡失败：" + messageOf(error)));
+          return c.json({ ok: true, started: true, tag, part: "summary", groupId: settings.group.id });
+        }
+        if (part === "files") {
+          void (async () => {
+            try {
+              if (currentSettings().autoDownloadSuffixes.length > 0) await autoDownload(version);
+            } catch (error) {
+              logWarn("oh-releases 手动发文件卡前补下载失败：" + messageOf(error));
+            }
+            await groupPush.pushVersion(
+              { tag, version: version.digest?.version ?? null, summary: version.digest?.summary ?? null, assets: version.assets },
+              { source: "manual", force: true, withSummary: false },
+            );
+          })().catch((error) => logWarn("oh-releases 手动发文件卡失败：" + messageOf(error)));
+          return c.json({ ok: true, started: true, tag, part: "files", groupId: settings.group.id });
+        }
+
         // 不带 name：补一次整版。先把手动勾过的文件补齐，再把已落地的传上去。
         if (!name) {
           void (async () => {

@@ -552,9 +552,11 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
    * 退成逐条正文。
    */
   async function announceSummary(version, { group, force = false } = {}) {
-    const key = "group_summary:" + group.id + ":" + version.tag;
+    const target = group ?? describeGroup().group;
+    const key = "group_summary:" + target.id + ":" + version.tag;
     // 摘要卡一版只发一次：它是「检测到更新」的卡，不跟着 force 重发。
-    if (store.getState(key, null) === "1") return { ok: true, skipped: "already-summarized" };
+    // pushVersion 里调用时固定传 force:false；手动「发摘要卡」按钮传 force:true 才重发。
+    if (!force && store.getState(key, null) === "1") return { ok: true, skipped: "already-summarized" };
 
     const detail = store.getVersion(version.tag);
     const digest = detail?.digest ?? {};
@@ -587,7 +589,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     const preview = { source: "HanaAgent " + label, news: news.slice(0, 3), summary: "查看更新详情" };
 
     if (self.uin > 0) {
-      const sent = await sendGroupForward(sdk, group.id, nodes, preview);
+      const sent = await sendGroupForward(sdk, target.id, nodes, preview);
       if (sent.ok) {
         store.setState(key, "1");
         return { ok: true, kind: "forward", resId: sent.resId ?? null, nodes: nodes.length };
@@ -597,7 +599,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
 
     let done = 0;
     for (const node of nodes) {
-      const result = await sendGroupText(sdk, group.id, node.text);
+      const result = await sendGroupText(sdk, target.id, node.text);
       if (!result.ok) {
         return { ok: false, code: result.code ?? "SEND_FAILED", message: result.message ?? "摘要卡没发出去", sent: done, total: nodes.length };
       }
@@ -693,18 +695,19 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     return list.every((name) => remote.has(name));
   }
 
-  async function pushVersion(version, { source = "auto", force = false } = {}) {
+  async function pushVersion(version, { source = "auto", force = false, withSummary = true } = {}) {
     const { group, enabled } = describeGroup();
     if (!enabled) return { ok: false, code: "GROUP_DISABLED", tag: version?.tag ?? null };
     if (!version || typeof version.tag !== "string" || !version.tag) {
       return { ok: false, code: "TAG_REQUIRED", message: "缺少版本" };
     }
 
-    // 摘要卡：一检测到就先发，不等文件下载、上传。一版只发一次，force 才重发。
+    // 摘要卡：一检测到就先发，不等文件下载、上传。一版只发一次（pushVersion 不重发摘要，
+    // 手动重发走 announceSummary 直接传 force），withSummary 为假时跳过。
     let summary = null;
-    if (group.announce !== false) {
+    if (withSummary && group.announce !== false) {
       try {
-        summary = await announceSummary(version, { group, force });
+        summary = await announceSummary(version, { group, force: false });
       } catch (error) {
         warn("摘要卡没发出去：" + (error && error.message ? error.message : String(error)));
       }
@@ -791,5 +794,5 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     };
   }
 
-  return { pushVersion, pushAsset, enabled: () => describeGroup().enabled };
+  return { pushVersion, pushAsset, announceSummary, enabled: () => describeGroup().enabled };
 }

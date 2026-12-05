@@ -1247,25 +1247,40 @@ function ReleasesCard() {
   );
 
   /**
-   * 重试发群：把这一版里失败的、以及没开始的都重排一遍。
+   * 手动发两张卡：摘要卡只发内容、不碰文件；文件卡补齐没传的文件，传完发出去。
    *
-   * 页面上不提供“现在就传”：发群是自动化的事。但中断或失败之后总得有个出口，
-   * 这个按钮就是那个出口。后端会跳过已经传成功的，只补缺的。
+   * 自动流程本来就会发，这两个按钮给的是“想单独再发一张”的出口。后端会跳过
+   * 已经传成功的文件，只补缺的。
    */
-  const [retryingGroup, setRetryingGroup] = React.useState(false);
-  const onRetryGroup = React.useCallback(async () => {
+  const [sendingSummary, setSendingSummary] = React.useState(false);
+  const onSendSummary = React.useCallback(async () => {
     if (!currentTag) return;
-    setRetryingGroup(true);
+    setSendingSummary(true);
     setNotice(null);
     try {
-      await postJson("group/upload", { tag: currentTag });
+      await postJson("group/upload", { tag: currentTag, part: "summary" });
+      setNotice("已把摘要卡重发到群里。");
+    } catch (err) {
+      setNotice("发摘要卡失败：" + err.message, "warn");
+    } finally {
+      setSendingSummary(false);
+    }
+  }, [currentTag]);
+
+  const [sendingFiles, setSendingFiles] = React.useState(false);
+  const onSendFiles = React.useCallback(async () => {
+    if (!currentTag) return;
+    setSendingFiles(true);
+    setNotice(null);
+    try {
+      await postJson("group/upload", { tag: currentTag, part: "files" });
       const rows = await api("group/uploads?tag=" + encodeURIComponent(currentTag));
       applyUploadRows(currentTag, rows?.items);
-      setNotice("已重新把这一版排上传，进度会自己更新。");
+      setNotice("已重新排上传文件，传完会发文件卡。");
     } catch (err) {
-      setNotice("重试失败：" + err.message, "warn");
+      setNotice("发文件卡失败：" + err.message, "warn");
     } finally {
-      setRetryingGroup(false);
+      setSendingFiles(false);
     }
   }, [currentTag, applyUploadRows]);
 
@@ -1608,6 +1623,8 @@ function ReleasesCard() {
   const failedUploads = (Array.isArray(currentDetail?.groupUploads) ? currentDetail.groupUploads : []).filter(
     (row) => row && row.state === "failed",
   );
+  /** 选没选群、勾没勾安装包：决定要不要给手动发卡的两个入口。 */
+  const groupEnabled = appState?.settings?.groupEnabled === true;
 
   /**
    * 资产区：安装包 / 压缩包 / 清单与校验，三组平行。
@@ -1661,20 +1678,28 @@ function ReleasesCard() {
         h("h2", { className: "hs-heading" }, "资产"),
         h("span", { className: "hs-caption" }, currentDetail.assets.length + " 个文件"),
       ),
-      // 发群是自动任务，平时这里不出声；有失败或中断才给一行提示与重试。
-      failedUploads.length
+      // 手动发两张卡：摘要一张、文件一张。只有选了群才给这两个入口；
+      // 有失败的就顺手把「N 份没传进群」贴在旁边，重试走「发文件卡」。
+      groupEnabled
         ? h(
             "div",
             { className: "or-asset-retry" },
+            failedUploads.length
+              ? h(
+                  "span",
+                  { className: "or-asset-retry__text" },
+                  failedUploads.length + " 份没传进群" + (failedUploads[0]?.error ? "：" + failedUploads[0].error : ""),
+                )
+              : null,
             h(
-              "span",
-              { className: "or-asset-retry__text" },
-              failedUploads.length + " 份没传进群" + (failedUploads[0]?.error ? "：" + failedUploads[0].error : ""),
+              Button,
+              { variant: "secondary", size: "sm", loading: sendingSummary, onClick: onSendSummary },
+              "发摘要卡",
             ),
             h(
               Button,
-              { variant: "secondary", size: "sm", loading: retryingGroup, onClick: onRetryGroup },
-              "重试发群",
+              { variant: "secondary", size: "sm", loading: sendingFiles, onClick: onSendFiles },
+              "发文件卡",
             ),
           )
         : null,
