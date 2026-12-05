@@ -27,9 +27,6 @@ import { assetGroupOf, stripVersion } from "./asset-display.js";
 
 const h = React.createElement;
 
-/** 直连 GitHub 时显示的地址（与后端拼出来的那条一致）。 */
-const OFFICIAL_SOURCE = "https://github.com";
-
 // ---------------------------------------------------------------- 网络
 
 async function api(path, init) {
@@ -68,7 +65,7 @@ const FIELD_LABEL = {
   autoDownloadSuffixes: "自动下载",
   autoDownload: "自动下载",
   downloadDir: "下载目录",
-  mirror: "下载源",
+  mirrors: "下载源",
   body: "请求体",
   group: "发到群",
   "group.id": "群号",
@@ -280,41 +277,25 @@ function SchedulingPanel({ scheduling, schedule, onResume, resuming }) {
 }
 
 /**
- * 下载源：一行。
+ * 下载源：一个列表。
  *
- * 默认直连 GitHub；要用镜像就点“修改”，填一个反代前缀（例如
- * `https://ghproxy.net`），下载时拼成 `<前缀>/github.com/<owner>/<repo>/…`。
- * App 不内置任何镜像，用哪条线路由用户自己决定。
+ * 前两项固定（官方 CDN、GitHub），不可删；下面能加任意条镜像，上限由后端给。
+ * 两条固定项的地址也写成模板，与用户加的镜像走同一套展开，页面上直接照着模板展示。
  */
-function SourceRow({ mirror, probe, onSave }) {
-  const [editing, setEditing] = React.useState(false);
-  const [draft, setDraft] = React.useState(mirror);
+function SourceList({ builtinSources, mirrors, maxMirrors, onSave }) {
+  const [draft, setDraft] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState(null);
-
-  React.useEffect(() => {
-    setDraft(mirror);
-  }, [mirror]);
-
-  const current = mirror || OFFICIAL_SOURCE;
-  const probeText =
-    probe === null || probe === undefined
-      ? null
-      : probe.state === "unreachable"
-        ? "上次探测连不上"
-        : probe.supportsRange === true
-          ? "上次探测可用 · 支持断点续传"
-          : probe.supportsRange === false
-            ? "上次探测可用 · 不支持断点续传"
-            : "上次探测可用";
+  const list = Array.isArray(mirrors) ? mirrors : [];
+  const builtins = Array.isArray(builtinSources) ? builtinSources : [];
+  const full = list.length >= maxMirrors;
 
   const commit = React.useCallback(
-    async (value) => {
+    async (next) => {
       setSaving(true);
       setError(null);
       try {
-        await onSave(value);
-        setEditing(false);
+        await onSave({ mirrors: next });
       } catch (err) {
         setError(err);
       } finally {
@@ -324,75 +305,74 @@ function SourceRow({ mirror, probe, onSave }) {
     [onSave],
   );
 
+  const add = () => {
+    const value = draft.trim();
+    if (!value || full) return;
+    setDraft("");
+    void commit([...list, value]);
+  };
+
   return h(SettingsRow, {
     label: "下载源",
-    hint: probeText ?? "安装包从这里下载。留空即直连 GitHub。",
+    hint: "这几条线路一起比速度，谁快用谁；某条下不动时换下一条。",
     layout: "stacked",
-    control: editing
-      ? h(
-          "div",
-          { className: "or-source-edit" },
-          h(TextInput, {
-            value: draft,
-            onChange: (event) => setDraft(event.target.value),
-            spellCheck: false,
-            autoFocus: true,
-            placeholder: "https://mirror.example/",
-            "aria-label": "下载源前缀",
-            onKeyDown: (event) => {
-              if (event.key === "Enter") commit(draft);
-              if (event.key === "Escape") {
-                setDraft(mirror);
-                setEditing(false);
-                setError(null);
-              }
-            },
-          }),
+    control: h(
+      "div",
+      { className: "or-source-picker" },
+      h(
+        "div",
+        { className: "or-source-list" },
+        builtins.map((item) =>
           h(
-            Inline,
-            { gap: "sm", align: "center" },
-            h(
-              Button,
-              { variant: "primary", size: "sm", loading: saving, onClick: () => commit(draft) },
-              "保存",
-            ),
+            "div",
+            { key: item.id, className: "or-source-item" },
+            h("span", { className: "or-source-item__name" }, item.label),
+            h("code", { className: "or-source-item__addr" }, item.template),
+            h("span", { className: "or-source-item__tag" }, "固定"),
+          ),
+        ),
+        list.map((prefix, index) =>
+          h(
+            "div",
+            { key: "mirror-" + index, className: "or-source-item" },
+            h("span", { className: "or-source-item__name" }, "镜像 " + (index + 1)),
+            h("code", { className: "or-source-item__addr" }, prefix),
             h(
               Button,
               {
                 variant: "ghost",
                 size: "sm",
-                onClick: () => {
-                  setDraft(mirror);
-                  setEditing(false);
-                  setError(null);
-                },
+                onClick: () => void commit(list.filter((_, i) => i !== index)),
+                "aria-label": "移除 " + prefix,
               },
-              "取消",
+              "移除",
             ),
-          ),
-          error ? h("div", { className: "or-source-error" }, error.message) : null,
-        )
-      : h(
-          "div",
-          { className: "or-source-view" },
-          h("code", { className: "or-set-mono" }, current),
-          h(
-            Inline,
-            { gap: "sm", align: "center" },
-            h(
-              Button,
-              { variant: "secondary", size: "sm", onClick: () => setEditing(true) },
-              "修改",
-            ),
-            mirror
-              ? h(
-                  Button,
-                  { variant: "ghost", size: "sm", loading: saving, onClick: () => commit("") },
-                  "恢复官方",
-                )
-              : null,
           ),
         ),
+      ),
+      h(
+        Inline,
+        { gap: "sm", align: "center", wrap: true },
+        h(TextInput, {
+          value: draft,
+          onChange: (event) => setDraft(event.target.value),
+          spellCheck: false,
+          placeholder: full ? "已达上限" : "https://mirror.example/${tag}/${asset}",
+          "aria-label": "镜像前缀",
+          disabled: full,
+          onKeyDown: (event) => {
+            if (event.key === "Enter") add();
+          },
+        }),
+        h(
+          Button,
+          { variant: "secondary", size: "sm", loading: saving, disabled: full, onClick: add },
+          "添加",
+        ),
+      ),
+      full ? h("div", { className: "or-source-hint" }, "最多 " + maxMirrors + " 个镜像。") : null,
+      error ? h("div", { className: "or-source-error" }, error.message) : null,
+    ),
   });
 }
 
@@ -772,8 +752,9 @@ export function SettingsPanel({ onSaved }) {
   const [intervalSec, setIntervalSec] = React.useState(21600);
   const [autoDownloadSuffixes, setAutoDownloadSuffixes] = React.useState([]);
   const [downloadDir, setDownloadDir] = React.useState("");
-  const [mirror, setMirror] = React.useState("");
-  const [mirrorProbe, setMirrorProbe] = React.useState(null);
+  const [mirrors, setMirrors] = React.useState([]);
+  const [builtinSources, setBuiltinSources] = React.useState([]);
+  const [maxMirrors, setMaxMirrors] = React.useState(4);
   // 发到群：群号 / 群名 / 要传的后缀 / 附带那句话
   const [group, setGroup] = React.useState({ id: "", name: "", folder: "", suffixes: [], announce: true });
   // HanaOneBot 的服务状态与群列表（直接拿后端探好的结果）
@@ -814,8 +795,10 @@ export function SettingsPanel({ onSaved }) {
     setIntervalSec(savedInterval);
     setAutoDownloadSuffixes(savedSuffixes);
     setDownloadDir(typeof settings.downloadDir === "string" ? settings.downloadDir : "");
-    setMirror(typeof settings.mirror === "string" ? settings.mirror : "");
-    setMirrorProbe(settings.mirrorProbe ?? null);
+    // 下载源是一个列表：官方 CDN 与 GitHub 固定在前，后面是用户加的镜像。
+    setMirrors(Array.isArray(settings.mirrors) ? settings.mirrors.filter((item) => typeof item === "string") : []);
+    if (Array.isArray(payload?.builtinSources)) setBuiltinSources(payload.builtinSources);
+    if (Number.isInteger(payload?.limits?.maxMirrors)) setMaxMirrors(payload.limits.maxMirrors);
     if (settings.group && typeof settings.group === "object") {
       const saved = settings.group;
       setGroup({
@@ -986,11 +969,11 @@ export function SettingsPanel({ onSaved }) {
     [commit],
   );
 
-  /** 下载源单独保存：它是一行即改即存的设置，不跟下面的草稿混在一起。 */
-  const saveMirror = React.useCallback(
-    async (value) => {
+  /** 下载源列表单独保存：它是一行即改即存的设置，不跟下面的草稿混在一起。 */
+  const saveMirrors = React.useCallback(
+    async (patch) => {
       setNotice(null);
-      const payload = await putSettings({ mirror: value });
+      const payload = await putSettings(patch);
       applyServerSettings(payload);
       if (typeof onSaved === "function") onSaved(payload);
     },
@@ -1123,7 +1106,7 @@ export function SettingsPanel({ onSaved }) {
         h(
           SettingsStack,
           { gap: "md", className: "or-set-stack" },
-          h(SourceRow, { mirror, probe: mirrorProbe, onSave: saveMirror }),
+          h(SourceList, { builtinSources, mirrors, maxMirrors, onSave: saveMirrors }),
           h(SettingsRow, {
             label: "保存位置",
             hint: downloadPath ? "实际落盘位置：" + downloadPath : "可以是任意可写目录。",

@@ -35,56 +35,128 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import path from "node:path";
 
 /**
- * GitHub 上 Release 附件的固定路径（不含主机）。
+ * 官方 CDN 的根。
  *
- * 镜像就是一个反代前缀，下载地址 = 前缀 + 这段路径。不内置任何镜像：
- * 走哪条线路由用户自己填，填空则直连 GitHub。
+ * 目录布局是 `<根>/<tag>/<文件名>`：一个版本一个目录，里面放这个版本的完整
+ * 发布产物（安装包、blockmap、yml、SHA256SUMS.txt、release-digest）。没有
+ * owner/repo 那两段，所以它不是一个 GitHub 反代前缀，得单独拼。
+ *
+ * 实测覆盖 v1.0.0 起的全部版本（含 beta 通道），v0.x 没有。这个边界由发布流程
+ * 决定、以后可能变，所以选它时仍要先确认那个版本在不在（见 app.js 的
+ * cdnTagAvailable），不在就回落 GitHub。
  */
-export function assetPath({ owner, repo, tag, asset }) {
-  return ["github.com", owner, repo, "releases", "download", tag, asset]
-    .map((part) => encodeURIComponent(part))
-    .join("/");
+export const OFFICIAL_CDN = "https://dl.openhanako.com";
+
+/** 下载源的三种取值，存在 settings.source。 */
+export const SOURCE_CDN = "cdn";
+export const SOURCE_GITHUB = "github";
+export const SOURCE_MIRROR = "mirror";
+
+export const SOURCE_KINDS = [SOURCE_CDN, SOURCE_GITHUB, SOURCE_MIRROR];
+
+/**
+ * 内建的下载源。两条都用模板写，与用户填的镜像走同一个展开函数。
+ *
+ * 官方 CDN 的目录是 `<根>/<tag>/<文件名>`，没有 owner/repo 那两段，所以它
+ * 不能按“前缀 + GitHub 路径”拼，但可以写成一份模板。
+ */
+export const BUILTIN_SOURCES = [
+  {
+    id: SOURCE_CDN,
+    label: "官方 CDN",
+    template: "https://dl.openhanako.com/${tag}/${asset}",
+    fixed: true,
+  },
+  {
+    id: SOURCE_GITHUB,
+    label: "GitHub",
+    template: "https://github.com/${owner}/${repo}/releases/download/${tag}/${asset}",
+    fixed: true,
+  },
+];
+
+/**
+ * 镜像模板里能用的占位符。
+ *
+ * 两种写法都认：`${tag}` 与 `{tag}`。`host` 是 github.com，方便写
+ * “自己的路径 + 官方那几段”这种镜像。
+ */
+export const PLACEHOLDERS = ["owner", "repo", "tag", "asset", "host"];
+
+/** 把模板里的占位符填上，认不出的原样留着。 */
+function fillPlaceholders(template, { owner, repo, tag, asset }) {
+  const values = {
+    owner: encodeURIComponent(owner),
+    repo: encodeURIComponent(repo),
+    tag: encodeURIComponent(tag),
+    asset: encodeURIComponent(asset),
+    host: "github.com",
+  };
+  return String(template).replace(/\$\{(\w+)\}|\{(\w+)\}/g, (whole, dollar, plain) => {
+    const name = dollar ?? plain;
+    return Object.prototype.hasOwnProperty.call(values, name) ? values[name] : whole;
+  });
 }
 
 /**
- * 拼出下载地址。
+ * 展开一条下载地址。内建两条与用户加的镜像走同一个函数。
  *
- * mirror 是用户填的前缀（可空）：
- *   ""                          → https://github.com/<owner>/<repo>/…
- *   "https://ghproxy.net/"      → https://ghproxy.net/github.com/<owner>/<repo>/…
- *   "https://gh-proxy.com"      → 同上，末尾斜线可有可无
- *
- * 前缀里若已经带了 `https://github.com/` 这类完整地址，就不再重复拼路径前缀，
- * 让用户把整条模板贴进来也能跑。
+ * 全是模板：`${tag}` `${asset}` `${owner}` `${repo}` `${host}` 按需填。
+ * 不带占位符的就原样返回（校验层已经不容许镜像写成纯前缀）。
  */
-export function resolveUrl(mirror, target) {
-  const base = typeof mirror === "string" ? mirror.trim() : "";
-  const suffix = assetPath(target);
-  if (!base) return "https://" + suffix;
-  if (/\/(?:releases\/download|[^/]+\/releases\/download)\//.test(base)) {
-    // 已经是完整地址：只把占位符换掉。
-    return fillPlaceholders(base, target);
-  }
-  return base.replace(/\/+$/, "") + "/" + suffix;
+export function expandTemplate(template, target) {
+  const base = typeof template === "string" ? template.trim() : "";
+  if (!base) return "";
+  return fillPlaceholders(base, target);
 }
 
-/** 把旧式的 {owner} {repo} {tag} {asset} 占位符填上。 */
-function fillPlaceholders(template, { owner, repo, tag, asset }) {
-  return template
-    .replaceAll("{owner}", encodeURIComponent(owner))
-    .replaceAll("{repo}", encodeURIComponent(repo))
-    .replaceAll("{tag}", encodeURIComponent(tag))
-    .replaceAll("{asset}", encodeURIComponent(asset));
+/**
+ * 按一条命名的源拼地址（startDownload 用）。未命名的一律当镜像模板。
+ *
+ * mirror 填空等价 github：旧库里只有 mirror 一项，留空就是直连。
+ */
+export function resolveSourceUrl({ source, mirror, ...target }) {
+  const builtin = BUILTIN_SOURCES.find((item) => item.id === source);
+  if (builtin) return expandTemplate(builtin.template, target);
+  const template = typeof mirror === "string" && mirror.trim() ? mirror : BUILTIN_SOURCES[1].template;
+  return expandTemplate(template, target);
+}
+
+/**
+ * 竞速候选：同一个文件在各条线路上的地址。
+ *
+ * 内建两条固定在前，后面跟用户自己加的镜像，全部用同一套模板展开。CDN 上没有
+ * 这个版本时它会 404，样本拉不回来，自然被淘汰。
+ */
+export function raceCandidates({ mirrors, ...target }) {
+  const list = BUILTIN_SOURCES.map((item) => ({
+    id: item.id,
+    label: item.label,
+    template: item.template,
+    url: expandTemplate(item.template, target),
+  }));
+  const templates = Array.isArray(mirrors) ? mirrors : [];
+  templates.forEach((template, index) => {
+    const trimmed = typeof template === "string" ? template.trim() : "";
+    if (!trimmed) return;
+    list.push({ id: "mirror:" + index, template: trimmed, url: expandTemplate(trimmed, target) });
+  });
+  return list;
 }
 
 /**
  * 下载地址候选：只有一条。
  *
- * 不内置镜像，也不再排优先级——用户配的那条就是唯一入口。
+ * 候选里不排优先级：用哪个源在选源时就定了（app.js 的 chooseSource 会先确认
+ * 该版本在不在官方 CDN 上，不在就用 GitHub）。这里不再做“这个失败换那个”的
+ * 隐式回退，失败原因才能直接对应到一条真实的地址。
  * supportsRange 恒为 null（未知）：分片与否由下载器探测结果决定，不预设。
  */
-export function planCandidates(mirror, target) {
-  return [{ id: "mirror", url: resolveUrl(mirror, target), supportsRange: null }];
+export function planCandidates(settings, target) {
+  const source = settings?.source ?? SOURCE_GITHUB;
+  return [
+    { id: source, url: resolveSourceUrl({ source, mirror: settings?.mirror, ...target }), supportsRange: null },
+  ];
 }
 
 /** 下载器入口，相对 App 安装目录。宿主校验它必须落在安装/数据目录内。 */
@@ -118,7 +190,8 @@ function isTransientReadError(error) {
  * @param {object} options.sdk          defineApp 里的 sdk（需要 runtime 与 tasks）
  * @param {string} options.dataDir      ctx.dataDir
  * @param {string} options.downloadDir  落盘目录（任意绝对路径；不存在会被建）
- * @param {string} options.mirror        反代前缀；空串则直连 GitHub
+ * @param {string} options.source       下载源（cdn / github / mirror），默认 mirror
+ * @param {string} options.mirror       反代前缀；source 为 mirror 时生效，空串则直连 GitHub
  * @param {string} options.tag          版本 tag
  * @param {object} options.asset        { name, size, sha256 }
  * @param {string} [options.owner]
@@ -133,6 +206,7 @@ export async function startDownload({
   tag,
   asset,
   mirror = "",
+  source = SOURCE_MIRROR,
   owner = "liliMozi",
   repo = "openhanako",
   onProgress,
@@ -171,9 +245,9 @@ export async function startDownload({
   // 上一轮的结果不能当这一轮的：先清掉，否则读到的可能是旧的"成功"。
   rmSync(resultPath, { force: true });
 
-  const candidates = planCandidates(mirror, { owner, repo, tag, asset: target });
+  const candidates = planCandidates({ source, mirror }, { owner, repo, tag, asset: target });
   if (!candidates.length) {
-    return { ok: false, tag, name: target, error: "镜像地址拼不出来，检查设置里的镜像前缀" };
+    return { ok: false, tag, name: target, error: "下载地址拼不出来，检查设置里的下载源" };
   }
 
   // 逐个候选试。正常只有一条；失败就直接报错，不自己换源。
@@ -239,7 +313,7 @@ export async function startDownload({
         args: [taskPath],
       });
       runtimeId = info?.runtimeId ?? null;
-      attempts.push({ mirror: candidate.id, runtimeId, url: candidate.url });
+      attempts.push({ source: candidate.id, runtimeId, url: candidate.url });
 
       // 尽力而为的进度：watch 的待发队列只有 16 条，慢读者会丢中间行，
       // 所以它只用来更新进度，不作为成败依据。
@@ -253,7 +327,7 @@ export async function startDownload({
       // 权威结果在文件里。等到它出现（或进程结束）再判定。
       const result = await readResult(resultPath, sdk, runtimeId);
       if (result?.ok) {
-        return { ...result, tag, name: target, mirror: candidate.id, attempts };
+        return { ...result, tag, name: target, source: candidate.id, attempts };
       }
       attempts[attempts.length - 1].error = result?.error ?? "未知失败";
     } catch (error) {

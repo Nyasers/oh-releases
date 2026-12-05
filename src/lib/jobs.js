@@ -120,7 +120,7 @@ export function createJobs() {
         total: Number.isFinite(total) ? total : null,
         speed: null,
         mode: null,
-        attemptMirror: null,
+        source: null,
         path: null,
         bytes: null,
         sha256: null,
@@ -165,7 +165,9 @@ export function createJobs() {
         record.state = "completed";
         if (typeof result.path === "string") record.path = result.path;
         if (Number.isFinite(result.bytes)) record.bytes = result.bytes;
-        if (typeof result.mirror === "string") record.attemptMirror = result.mirror;
+        // 实际走的是哪个源（cdn / github / mirror）：选源时可能因为 CDN 没有这个
+        // 版本而回落 GitHub，记下来才知道这份文件到底从哪来的。
+        if (typeof result.source === "string") record.source = result.source;
         // 校验结果要透出来：上游没给 hash 时下载依旧成功，但不能当成“已校验”。
         record.sha256 = typeof result.sha256 === "string" ? result.sha256 : null;
         record.expectedSha256 = typeof result.expectedSha256 === "string" ? result.expectedSha256 : null;

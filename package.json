@@ -16,6 +16,7 @@
     "check": "node scripts/check-type.mjs && node scripts/build-app.mjs",
     "test:backfill": "node scripts/sim-backfill.mjs",
     "test:download": "node scripts/sim-download.mjs",
+    "test:source": "node scripts/sim-source.mjs",
     "test:group": "node scripts/sim-group.mjs",
     "test:order": "node scripts/sim-order.mjs",
     "pack": "node scripts/pack.mjs",

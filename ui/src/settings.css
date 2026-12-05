@@ -87,6 +87,57 @@
 }
 
 /* ── 下载源 ───────────────────────────────────────────────────────── */
+/* 三个选项一行，下面跟当前线路（或输入框）。 */
+.or-source-picker {
+  display: grid;
+  gap: var(--hs-space-8);
+  min-width: 0;
+}
+
+/* 源列表：每条一行，名称、地址、标签/移除按钮。 */
+.or-source-list {
+  display: grid;
+  gap: var(--hs-space-6);
+  min-width: 0;
+}
+
+.or-source-item {
+  display: flex;
+  align-items: center;
+  gap: var(--hs-space-8);
+  min-width: 0;
+}
+
+.or-source-item__name {
+  flex: none;
+  min-width: 4.5em;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.or-source-item__addr {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.or-source-item__tag {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0.7;
+}
+
+.or-source-hint {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
 /* 当前值是一行代码块，右边跟操作按钮。 */
 .or-source-view {
   display: flex;

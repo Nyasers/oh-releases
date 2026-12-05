@@ -28,6 +28,7 @@
  * 靠控制文件里的分片进度接着下）。
  */
 import http from "node:http";
+import https from "node:https";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { createPool } from "./pool.mjs";
@@ -196,6 +197,93 @@ const readBody = (req) =>
 
 const readJson = readBody;
 
+// ---------------------------------------------------------------- 竞速
+
+/**
+ * 竞速取样：每条源开四路、每路 512 KiB，算聚合吞吐。
+ *
+ * 为什么放在这里而不是 App 里：AppHost 的 network.fetch 与下载器走的不是同一条
+ * 网络路径，实测同一个地址两边差几十倍。竞速要预测的是下载器能拿到多少，所以
+ * 必须用下载器这套 http 栈来量。
+ */
+const RACE_CONNECTIONS = 4;
+const RACE_BYTES_PER_CONNECTION = 512 * 1024;
+const RACE_TIMEOUT_MS = 8000;
+
+/** 发一个带 Range 的 GET，跟随重定向，只把响应头交回去。 */
+function openRange(url, { start, end, timeoutMs = RACE_TIMEOUT_MS, redirects = 0 } = {}) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = new URL(url);
+    } catch {
+      reject(new Error("地址不合法：" + url));
+      return;
+    }
+    const mod = target.protocol === "https:" ? https : http;
+    const req = mod.request(
+      target,
+      {
+        method: "GET",
+        // identity：不要压缩，否则统计到的字节跟实际下载不是一回事。
+        headers: { range: `bytes=${start}-${end}`, "accept-encoding": "identity" },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const location = res.headers.location;
+        if ([301, 302, 303, 307, 308].includes(status) && location && redirects < 3) {
+          res.resume();
+          const next = new URL(location, target).toString();
+          openRange(next, { start, end, timeoutMs, redirects: redirects + 1 }).then(resolve, reject);
+          return;
+        }
+        resolve({ status, res });
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("超时")));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/** 一路连接：收完这段字节就撒手。 */
+async function readOne(url, start, end) {
+  const { status, res } = await openRange(url, { start, end });
+  if (status !== 200 && status !== 206) {
+    res.resume();
+    throw new Error("HTTP " + status);
+  }
+  let bytes = 0;
+  await new Promise((resolve, reject) => {
+    res.on("data", (chunk) => {
+      bytes += chunk.length;
+    });
+    res.on("end", resolve);
+    res.on("error", reject);
+    res.on("aborted", () => reject(new Error("连接被对端中断")));
+  });
+  return bytes;
+}
+
+/** 测一条源：四路并发，报聚合带宽。 */
+async function measureCandidate(candidate) {
+  const started = Date.now();
+  try {
+    const parts = await Promise.all(
+      Array.from({ length: RACE_CONNECTIONS }, (_, index) => {
+        const start = index * RACE_BYTES_PER_CONNECTION;
+        return readOne(candidate.url, start, start + RACE_BYTES_PER_CONNECTION - 1);
+      }),
+    );
+    const bytes = parts.reduce((sum, n) => sum + n, 0);
+    const ms = Math.max(1, Date.now() - started);
+    return { id: candidate.id, ok: true, bytes, ms, bps: Math.round((bytes * 1000) / ms) };
+  } catch (error) {
+    return { id: candidate.id, ok: false, ms: Math.max(1, Date.now() - started), error: String(error?.message ?? error) };
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   const route = url.pathname.replace(/\/+$/, "") || "/";
@@ -237,6 +325,18 @@ const server = http.createServer(async (req, res) => {
         pool: pool.snapshot(),
         downloads: [...sessions.values()].map(serialize),
       });
+    }
+
+    if (route === "/race" && req.method === "POST") {
+      const body = await readJson(req);
+      const list = Array.isArray(body?.candidates)
+        ? body.candidates.filter((item) => item && typeof item.url === "string" && item.url)
+        : [];
+      if (!list.length) return json(res, 400, { ok: false, error: "race 需要 candidates" });
+      const results = await Promise.all(
+        list.map((item) => measureCandidate({ id: String(item.id ?? item.url), url: item.url })),
+      );
+      return json(res, 200, { ok: true, results });
     }
 
     if (route === "/enqueue" && req.method === "POST") {

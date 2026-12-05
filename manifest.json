@@ -21,10 +21,7 @@
     "allowedHosts": [
       "github.com",
       "*.githubusercontent.com",
-      "ghproxy.net",
-      "gh-proxy.com",
-      "ghfast.top",
-      "gh.llkk.cc"
+      "dl.openhanako.com"
     ],
     "methods": [
       "GET",

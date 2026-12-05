@@ -271,6 +271,27 @@ export async function setPoolLimit(sdk, dataDir, limit) {
 }
 
 /**
+ * 让常驻服务测两条源的带宽。
+ *
+ * 竞速必须在服务里跑：AppHost 的 fetch 与下载器不是同一条网络路径，量出来的数
+ * 不代表下载速度。这里只负责把候选交给它，判定留给调用方。
+ */
+export async function raceSources(sdk, dataDir, candidates, options) {
+  const { runtimeId } = await ensureService(sdk, dataDir, options);
+  const response = await sdk.runtime.fetch(runtimeId, "/race", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ candidates }),
+    timeoutMs: 20000,
+  });
+  const payload = await response.json();
+  if (!payload?.ok || !Array.isArray(payload.results)) {
+    throw new Error(payload?.error ?? "竞速没有返回结果");
+  }
+  return payload.results;
+}
+
+/**
  * 入队一个下载。
  *
  * @param {object} options
