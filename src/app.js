@@ -2017,6 +2017,26 @@ export default defineApp(async (sdk) => {
   void resumeInterruptedDownloads().catch((error) => {
     logWarn("接上中断的自动下载失败：" + messageOf(error));
   });
+
+  // 上一次运行时没传完的发群任务：开机时对一次账。
+  // 传输在协议端跑，进程重启后它可能早就传完了，库里那一行却还停在 uploading。
+  void groupPush
+    .reconcileInterrupted()
+    .then((result) => {
+      if (!result || (!result.done && !result.failed)) return;
+      logInfo(
+        "oh-releases 发群记录对账：" +
+          result.checked +
+          " 条未完成，done " +
+          result.done +
+          " 条、failed " +
+          result.failed +
+          " 条",
+      );
+    })
+    .catch((error) => {
+      logWarn("发群记录对账失败：" + messageOf(error));
+    });
 });
 
 /** 探测当前生效的下载源：发一个字节的 Range 请求，看是否 206 + content-range。 */
