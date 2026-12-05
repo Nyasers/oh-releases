@@ -288,15 +288,42 @@ export function sweepStaleUploads(store, { now = Date.now(), maxAgeMs = STALE_UP
  * @param {object} deps.store       库
  * @param {Function} deps.getSettings 读当前设置
  * @param {Function} deps.ensureLocalFile ({ tag, name }) => { ok, path, error, verified }
+ *   拿不到就先把这份下下来；正在下就等它落地。传一个版本时每份并行调这一份。
  * @param {Function} [deps.onEvent] (type, payload) => void  推给页面的进度事件
  * @param {Function} [deps.log]     (message) => void
  */
-export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, isDownloaded, onEvent, log }) {
+export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, onEvent, log }) {
   const emit = typeof onEvent === "function" ? onEvent : () => {};
   const warn = typeof log === "function" ? log : () => {};
 
   /** 同一个文件不要同时传两次：页面点了按钮，自动流程也可能同时到了这里。 */
   const inflight = new Map();
+
+  /**
+   * 上传闸：协议端的上传通道是独占的，多份同时推只会互相拖慢。
+   *
+   * 闸门只拦“开始上传”这一步，不拦前面的等落地：几份文件可以同时在下、同时
+   * 等它们落地，谁先落地谁先进队列，然后一份一份往外推。
+   */
+  let uploadChain = Promise.resolve();
+  function serialUpload(work) {
+    const next = uploadChain.then(work, work);
+    // 一份失败不能把闸卡死：链上只留一个已处理的副本。
+    uploadChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /**
+   * 同一版只跑一套编排。
+   *
+   * 一次发版可能被三处同时叫起来：轮询发现新版本、每份下载落地后的补发、
+   * 以及页面上的手动按钮。它们要的是同一件事，各跑一遍只会重复问群文件、
+   * 重复排队。force 的手动重发不受这个限制。
+   */
+  const versionRuns = new Map();
 
   function describeGroup() {
     const settings = getSettings();
@@ -860,12 +887,6 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     return { ok: true, kind: "text", messages: done };
   }
 
-  /**
-   * 传一个版本里勾选的全部安装包，然后发一句话。
-   *
-   * 串行：协议端的上传通道是独占的，并发只会互相拖慢，而且这些文件本来就是
-   * 同一个版本的配套件，没有并行必要。
-   */
   /** 这一版的这几份是不是都已经在群里了。问不到就返回 null（当作不知道）。 */
   async function groupHasAll(group, names) {
     const list = Array.isArray(names) ? names.filter(Boolean) : [];
@@ -875,8 +896,8 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     return list.every((name) => remote.has(name));
   }
 
-  async function pushVersion(version, { source = "auto", force = false, withSummary = true } = {}) {
-    const { group, enabled } = describeGroup();
+  async function runPush(version, { source = "auto", force = false, withSummary = true } = {}) {
+    const { settings, group, enabled } = describeGroup();
     if (!enabled) return { ok: false, code: "GROUP_DISABLED", tag: version?.tag ?? null };
     if (!version || typeof version.tag !== "string" || !version.tag) {
       return { ok: false, code: "TAG_REQUIRED", message: "缺少版本" };
@@ -892,43 +913,50 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
         warn("摘要卡没发出去：" + (error && error.message ? error.message : String(error)));
       }
     }
+    const autoSuffixes = Array.isArray(settings.autoDownloadSuffixes) ? settings.autoDownloadSuffixes : [];
     const all = (Array.isArray(version.assets) ? version.assets : []).filter(
       (asset) => asset && typeof asset.name === "string" && asset.name,
     );
 
-    // 传哪些文件，看实际下载了什么；但只要下载清单里还有没落地的，就整批先不发。
-    // 群里发一半、过半小时再补一半，比晚一会儿发难看多了。
-    let assets;
-    if (typeof isDownloaded === "function") {
-      const settings = describeGroup().settings ?? {};
-      const autoSuffixes = Array.isArray(settings.autoDownloadSuffixes) ? settings.autoDownloadSuffixes : [];
-      // 有下载清单就以它为准，缺一份都先不发；没配清单就传手头已经有的。
-      const wanted = autoSuffixes.length ? pickAssetsBySuffix(all, autoSuffixes) : all;
-      const landed = [];
-      for (const asset of wanted) {
-        if (await isDownloaded({ tag: version.tag, name: asset.name })) landed.push(asset);
-      }
-      if (autoSuffixes.length && landed.length < wanted.length) {
-        return {
-          ok: true,
-          tag: version.tag,
-          skipped: "waiting-download",
-          missing: wanted.filter((asset) => !landed.includes(asset)).map((asset) => asset.name),
-          results: [],
-        };
-      }
-      if (!landed.length) return { ok: true, tag: version.tag, skipped: "nothing-downloaded", results: [] };
-      assets = landed;
-    } else {
-      assets = pickAssetsBySuffix(all, group.suffixes);
-      if (!assets.length) return { ok: true, tag: version.tag, skipped: "no-matching-asset", results: [] };
+    // 传哪些文件：有下载清单就以清单为准，没配就按群设置的后缀。
+    const assets = autoSuffixes.length ? pickAssetsBySuffix(all, autoSuffixes) : pickAssetsBySuffix(all, group.suffixes);
+    if (!assets.length) {
+      return { ok: true, tag: version.tag, skipped: "no-matching-asset", results: [] };
     }
 
-    const results = [];
-    for (const asset of assets) {
-      // 上传始终去重：群里有就不动。force 只管“卡要不要重发”，不管传。
-      results.push(await pushAsset(version.tag, asset.name, { source }));
-    }
+    /**
+     * 一份一份传，但不一份一份等。
+     *
+     * 每份先各自等它落地（下载本来就是并行的），落地那一刻就进上传队列。所以
+     * 第一份下完就开传，后面的还在下也不影响；上传自己仍然是串行的，一份收尾
+     * 才轮到下一份。
+     */
+    const tasks = assets.map((asset) =>
+      (async () => {
+        const local = await ensureLocalFile({ tag: version.tag, name: asset.name });
+        if (!local || local.ok !== true) {
+          const message = (local && local.message) || "拿不到本地文件";
+          record({
+            tag: version.tag,
+            name: asset.name,
+            groupId: group.id,
+            state: "failed",
+            error: message,
+            updatedAt: Date.now(),
+          });
+          progressEvent(version.tag, asset.name, "failed", { error: message });
+          return { ok: false, code: "LOCAL_FILE_UNAVAILABLE", message, tag: version.tag, name: asset.name };
+        }
+        return await serialUpload(() => pushAsset(version.tag, asset.name, { source }));
+      })().catch((error) => ({
+        ok: false,
+        code: "PUSH_FAILED",
+        message: String(error && error.message ? error.message : error),
+        tag: version.tag,
+        name: asset.name,
+      })),
+    );
+    const results = await Promise.all(tasks);
 
     const uploaded = results.filter((item) => item.ok && !item.skipped);
     const failed = results.filter((item) => !item.ok);
@@ -972,6 +1000,32 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
       announced,
       results,
     };
+  }
+
+  /**
+   * 传一个版本里勾选的全部安装包，并等这一版进群后发一张卡。
+   *
+   * 下载是并行的，上传是串行的：每份落地就进队列，不等整批下完；最后一份进群
+   * 之后才发卡，群里不会先看到一张不完整的清单。
+   *
+   * 同一版被多处同时叫起来时（轮询发现新版本、每份落地后的补发、页面上的
+   * 按钮），共用同一次编排；force 的手动重发不共用。
+   */
+  function pushVersion(version, options = {}) {
+    const tag = version && typeof version.tag === "string" ? version.tag : "";
+    if (options.force !== true && tag) {
+      const running = versionRuns.get(tag);
+      if (running) return running;
+    }
+    const run = runPush(version, options);
+    if (tag) {
+      versionRuns.set(tag, run);
+      const clear = () => {
+        if (versionRuns.get(tag) === run) versionRuns.delete(tag);
+      };
+      run.then(clear, clear);
+    }
+    return run;
   }
 
   return { pushVersion, pushAsset, announceSummary, reconcileInterrupted, enabled: () => describeGroup().enabled };
