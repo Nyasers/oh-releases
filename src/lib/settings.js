@@ -10,6 +10,7 @@
  */
 import path from "node:path";
 import { assetSuffix } from "./upstream.js";
+import { PLACEHOLDERS } from "./download.js";
 
 /** state 表里存整份设置的键。 */
 export const STATE_SETTINGS = "settings";
@@ -42,10 +43,13 @@ export function defaultDownloadDir(dataDir) {
 }
 
 /**
- * 默认设置。自动下载默认一项都不勾，镜像留空（直连 GitHub）。
+ * 默认设置。自动下载默认一项都不勾，镜像列表默认空。
  *
  * autoDownloadSuffixes 存的是安装包后缀（exe / dmg / deb 这类），不是文件名，
  * 也不是全名。后缀跨版本不变，所以勾一次就管以后每个版本。
+ *
+ * 下载源不再是一个单选项：官方 CDN 与 GitHub 恒在候选里，mirrors 存用户自己加
+ * 的反代前缀。它们一起排队竞速，谁快用谁（见 app.js 的 chooseSource）。
  */
 export function defaultSettings(dataDir) {
   return {
@@ -53,8 +57,8 @@ export function defaultSettings(dataDir) {
     autoDownloadSuffixes: [],
     autoDownload: false,
     downloadDir: defaultDownloadDir(dataDir),
-    mirror: "",
-    mirrorProbe: null,
+    // 自定义镜像前缀：官方 CDN 与 GitHub 之外的额外线路。
+    mirrors: [],
     // 总连接数：所有下载任务加起来的并发连接上限。
     poolLimit: 8,
     // 发版到 QQ 群：要传到哪个群、哪个文件夹、传哪几种后缀，以及传完要不要
@@ -179,10 +183,10 @@ export function validateSettings(dataDir, input, base = defaultSettings(dataDir)
     out.downloadDir = normalized.value;
   }
 
-  if (input.mirror !== undefined) {
-    const checked = normalizeMirror(input.mirror);
-    if (!checked.ok) return checked;
-    out.mirror = checked.value;
+  if (input.mirrors !== undefined) {
+    const parsed = normalizeMirrors(input.mirrors);
+    if (!parsed.ok) return parsed;
+    out.mirrors = parsed.value;
   }
 
   if (input.poolLimit !== undefined) {
@@ -191,17 +195,6 @@ export function validateSettings(dataDir, input, base = defaultSettings(dataDir)
       return reject("poolLimit", "总连接数必须是 1 到 1024 之间的整数");
     }
     out.poolLimit = raw;
-  }
-
-  if (input.mirrorProbe !== undefined) {
-    const probe = isPlainObject(input.mirrorProbe) ? input.mirrorProbe : null;
-    out.mirrorProbe = probe
-      ? {
-          state: probe.state === "unreachable" ? "unreachable" : "reachable",
-          supportsRange: probe.supportsRange === true ? true : probe.supportsRange === false ? false : null,
-          checkedAt: Number.isFinite(probe.checkedAt) ? probe.checkedAt : null,
-        }
-      : null;
   }
 
   if (input.group !== undefined) {
@@ -252,26 +245,76 @@ export function validateSettings(dataDir, input, base = defaultSettings(dataDir)
 /**
  * 校验镜像前缀。
  *
- * 空串合法：直连 GitHub。非空时必须带 http(s):// 协议头，且不能带查询串与片段——
- * 它是前缀，后面要拼 `github.com/<owner>/<repo>/releases/download/…`。
+ * 空串合法（等于没填）。非空时必须带 http(s):// 协议头，且不能带查询串与片段。
+ * 可以是一段纯前缀，也可以是一份带占位符的模板；模板里的占位符只认白名单。
  */
 export function normalizeMirror(value) {
-  if (typeof value !== "string") return reject("mirror", "镜像地址必须是字符串");
+  if (typeof value !== "string") return reject("mirrors", "镜像地址必须是字符串");
   const trimmed = value.trim();
   if (!trimmed) return { ok: true, value: "" };
   if (!/^https?:\/\//i.test(trimmed)) {
-    return reject("mirror", "镜像地址必须以 http:// 或 https:// 开头，留空则直连 GitHub");
+    return reject("mirrors", "镜像地址必须以 http:// 或 https:// 开头");
   }
+
+  // 占位符先看：认不出的是写错了，让它当场报错，别等拼出坏地址才失败。
+  const used = [];
+  const unknown = [];
+  for (const match of trimmed.matchAll(/\$\{(\w+)\}|\{(\w+)\}/g)) {
+    const name = match[1] ?? match[2];
+    if (PLACEHOLDERS.includes(name)) {
+      if (!used.includes(name)) used.push(name);
+    } else if (!unknown.includes(name)) {
+      unknown.push(name);
+    }
+  }
+  if (unknown.length) {
+    return reject(
+      "mirrors",
+      "未知占位符 " +
+        unknown.map((name) => "${" + name + "}").join("、") +
+        "，可用：" +
+        PLACEHOLDERS.map((name) => "${" + name + "}").join(" "),
+    );
+  }
+  // 只填前缀不再支持：那条路会把一个大活人带回“镜像根地址该不该带尾斜线”这种问题上。
+  if (!used.length) {
+    return reject(
+      "mirrors",
+      "镜像要写成含占位符的完整地址，例如 https://m.example/${tag}/${asset}",
+    );
+  }
+
   let parsed;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(trimmed.replace(/\$\{(\w+)\}|\{(\w+)\}/g, "x"));
   } catch {
-    return reject("mirror", "镜像地址不是合法 URL：" + trimmed);
+    return reject("mirrors", "镜像地址不是合法 URL：" + trimmed);
   }
   if (parsed.search || parsed.hash) {
-    return reject("mirror", "镜像地址不能带查询串或片段");
+    return reject("mirrors", "镜像地址不能带查询串或片段");
   }
   return { ok: true, value: trimmed.replace(/\/+$/, "") };
+}
+
+/** 自定义镜像最多几个：再多的话竞速取样开销就不划算了。 */
+export const MAX_MIRRORS = 4;
+
+/**
+ * 归一化一份镜像前缀列表。
+ *
+ * 空串直接丢掉（等于没填），重复的只留第一条。上限卡在 MAX_MIRRORS。
+ */
+function normalizeMirrors(input) {
+  if (!Array.isArray(input)) return reject("mirrors", "镜像列表必须是数组");
+  const out = [];
+  for (const item of input) {
+    const checked = normalizeMirror(item);
+    if (!checked.ok) return reject("mirrors", checked.error.message);
+    if (!checked.value) continue;
+    if (!out.includes(checked.value)) out.push(checked.value);
+  }
+  if (out.length > MAX_MIRRORS) return reject("mirrors", "最多加 " + MAX_MIRRORS + " 个镜像");
+  return { ok: true, value: out };
 }
 
 /** 从库里读设置。缺项与坏值一律回落到默认值，不让一处坏数据拖垮整个页面。 */
@@ -317,20 +360,26 @@ export function readSettings(store, dataDir) {
   if (typeof parsed.downloadDir === "string" && parsed.downloadDir.trim()) {
     out.downloadDir = parsed.downloadDir.trim();
   }
-  if (typeof parsed.mirror === "string") {
-    const checked = normalizeMirror(parsed.mirror);
-    if (checked.ok) out.mirror = checked.value;
+  // 镜像列表：新库直接读 mirrors；旧库只有一个 mirror，搬进来。
+  const mirrorSource = Array.isArray(parsed.mirrors)
+    ? parsed.mirrors
+    : typeof parsed.mirror === "string"
+      ? [parsed.mirror]
+      : [];
+  const mirrors = [];
+  for (const item of mirrorSource) {
+    const raw = typeof item === "string" ? item.trim() : "";
+    if (!raw) continue;
+    // 旧库里的纯前缀升成模板：展开后的地址与原来的“前缀 + GitHub 路径”一致。
+    const candidate = /\$\{|\{/.test(raw)
+      ? raw
+      : raw.replace(/\/+$/, "") + "/${host}/${owner}/${repo}/releases/download/${tag}/${asset}";
+    const checked = normalizeMirror(candidate);
+    if (checked.ok && checked.value && !mirrors.includes(checked.value)) mirrors.push(checked.value);
   }
+  out.mirrors = mirrors.slice(0, MAX_MIRRORS);
   if (Number.isInteger(parsed.poolLimit) && parsed.poolLimit >= 1 && parsed.poolLimit <= 1024) {
     out.poolLimit = parsed.poolLimit;
-  }
-  if (isPlainObject(parsed.mirrorProbe)) {
-    const probe = parsed.mirrorProbe;
-    out.mirrorProbe = {
-      state: probe.state === "unreachable" ? "unreachable" : "reachable",
-      supportsRange: probe.supportsRange === true ? true : probe.supportsRange === false ? false : null,
-      checkedAt: Number.isFinite(probe.checkedAt) ? probe.checkedAt : null,
-    };
   }
   if (isPlainObject(parsed.group)) {
     const group = parsed.group;

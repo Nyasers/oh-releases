@@ -7,7 +7,7 @@
 - **订阅**：定时读 `releases.atom`（带 ETag，未变化时 304 零字节），按 tag 去重判断是否新版
 - **回填**：首次运行从 tags 分页往回抓历史版本，遇到没有 digest 的断口继续往前找接续点
 - **展示**：一张整页卡，顶部切“版本 / 设置”；版本视图左侧版本列表，正文区是变更条目，右侧是安装包 / 压缩包 / 清单三组资产
-- **下载**：常驻下载服务维护一个全局连接池，断点续传、分片并行、进度回传，下完按官方 sha256 校验；下载源由用户自己配（直连 GitHub 或自填反代前缀）
+- **下载**：常驻下载服务维护一个全局连接池，断点续传、分片并行、进度回传，下完按官方 sha256 校验；下载源是一份模板列表（官方 CDN 与 GitHub 固定，其余自加），竞速选快的
 - **下载页**：主页第三个视图，实时看总速度、连接占用、每个任务的进度；支持暂停、继续、取消，连接数按 2 的幂调节
 - **发到群**：新版本入库后，把勾过的安装包传到指定 QQ 群的文件里，再在群里发一句话。走 [HanaOneBot](../HanaOneBot) 的 `app:hanaonebot/call` 服务，装包本身由本 App 自己下（镜像、续传、sha256 校验都在这一条路上）
 - **未读提醒**：库里有没看过的版本时，卡片页按钮与页内“版本”标签各带一颗点；停在最新一版就算看过
@@ -44,6 +44,7 @@ pnpm install
 pnpm run check          # 语法/import/manifest 检查 + 构建
 pnpm run test:backfill  # 回填与断口逻辑（离线，打桩上游）
 pnpm run test:download  # 下载器逻辑（离线，打桩文件与网络）
+pnpm run test:source    # 下载源地址拼接与设置兼容（离线，纯字符串）
 pnpm run test:group     # 发群编排（离线，假 sdk 扮 HanaOneBot）
 pnpm run pack           # 产出 releases/oh-releases-v0.1.0.zip
 pnpm run install:local  # 装进本机宿主
@@ -72,10 +73,58 @@ pnpm run install:local  # 装进本机宿主
 
 ## 下载源
 
-不内置任何镜像。默认为直连 `https://github.com`；在设置里点“修改”填一个反代前缀
-（例如 `https://ghproxy.net`），下载地址就是 `<前缀>/github.com/<owner>/<repo>/releases/download/<tag>/<asset>`。
-镜像只是反代前缀，不认占位符模板。下载完会按 GitHub 官方 sha256 校验；
-上游没给 sha256 的版本仍然允许下载，但结果里 `verified: false`。
+一份列表。官方 CDN 与 GitHub 恒在列表里，不可删；下面是用户自己加的镜像模板
+（`settings.mirrors`，最多 4 个）。四条都写成模板，走同一个展开函数：
+
+| 源 | 模板 |
+|---|---|
+| 官方 CDN（固定） | `https://dl.openhanako.com/${tag}/${asset}` |
+| GitHub（固定） | `https://github.com/${owner}/${repo}/releases/download/${tag}/${asset}` |
+| 镜像（可增删） | 任意模板 |
+
+镜像只有一种写法：带占位符的完整地址，不再支持“只填前缀然后自动拼路径”。
+
+- 可用 `${tag}` `${asset}` `${owner}` `${repo}` `${host}`，`${tag}` 与 `{tag}` 两种花括号
+  写法都认。`${host}` 是 `github.com`，需要写官方那几段时用它。
+- 写错占位符名、或者一个占位符都没写，都会在保存时被拒，不会等到下载才失败。
+- 旧库里存的纯前缀会自动升成等价模板：前缀后面接
+  `${host}/${owner}/${repo}/releases/download/${tag}/${asset}`，展开结果与原来一致。
+- 镜像域名不写进 `network.allowedHosts`：竞速与下载都在常驻服务的 `local-machine`
+  运行时里跑，那条路不受主机白名单约束，用户加什么镜像都不用改清单。
+
+官方 CDN 的目录布局与 GitHub 不同：一个版本一个目录，没有 owner/repo 那两段，
+所以它不能按“前缀 + GitHub 路径”拼，但可以写成一份模板——上面那两条内建的就是。
+目录里放的是这个版本的完整发布产物，`SHA256SUMS.txt` 与 GitHub 上记录的 sha256 一致。
+
+官方下载页（`openhanako.com/download`）也是这个顺序：页面上的 `href` 写 GitHub
+作为无 JavaScript 时的降级路径，页脚脚本再把它改写成
+`https://dl.openhanako.com/<tag>/<asset>`。
+
+**CDN 的覆盖范围是 v1.0.0 起的全部版本，beta 通道也在里面**：实测 100 个 tag 里
+25 个 v1（含 `v1.6.9-beta`、`v1.5.98-beta` 这些）全部 200，v0.x 全部 404。这个边界由
+发布流程决定，以后可能变，所以不拿它当配置写死，而是让竞速自己判断：CDN 上没有
+这个版本时样本拉不回来，自然排到后面。
+
+## 竞速
+
+同一个文件会把列表里的源一起比一遍带宽，按快慢排成队列，下载按序尝试（最多两条）：
+
+竞速跑在常驻下载服务里，用它下载时同一套 http 栈，四路并发各拉 512 KiB 算聚合吞吐。
+这一点是实测定下来的：AppHost 的 `network.fetch` 与下载器不是同一条网络路径，同一个
+地址两边量出来能差几十倍（曾出现样本 0.84 MB/s、实际下载 43 MB/s），拿 AppHost 的数
+当作带宽依据会把两条源的地位弄反。服务起不来时才退回 AppHost 自己测，那时只信排序
+不信数值。
+
+CDN 上没有这个版本时它会 404，样本拉不回来，自然被淘汰，所以不需要再单独探一次
+“这个 tag 在不在”。样本只读 1 MiB 就抬断，不会把整份文件拉下来；结果按源组合缓存
+十分钟，自动下载一批文件只竞速一次。实际走的源记在下载记录的 `source` 字段里。
+
+CDN 下载失败（5xx、超时、连接被断这类网络问题）时会换下一条：各条是同一份产物，
+校验还是同一把 sha256。sha256 对不上、磁盘写不进去这类失败不换源，换一条线路也是
+同一个结果。卡住不动也算失败：二十秒内一个字节都没给就取消这次下载改走下一条，
+不让每条各自超时把等待翻倍。失败信息里会写明是哪个源没成。
+下载完按库里存的 GitHub 官方 sha256 校验；上游没给 sha256 的版本仍然允许下载，
+但结果里 `verified: false`。
 
 **没有** `app/ui.open-external`：宿主的界面能力白名单里，`external.open` 只允许 `page / widget / settings / function-panel`，不含 `card`，而这面卡在宿主里就是 `card` 槽位。所以卡底的数据来源只作纯文本展示，不做成可点链接。
 

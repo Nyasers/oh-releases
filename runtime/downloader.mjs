@@ -330,10 +330,10 @@ function drain(res) {
  * 边界，按不支持处理。返回 total 时优先用 content-range 的总长（比 content-length 准，
  * 后者是这一段的长度）。
  */
-export async function probeRange(url, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+export async function probeRange(url, { timeoutMs = DEFAULT_TIMEOUT_MS, signal = null } = {}) {
   let res;
   try {
-    res = await request(url, { headers: { range: "bytes=0-1023" }, timeoutMs });
+    res = await request(url, { headers: { range: "bytes=0-1023" }, timeoutMs, signal });
   } catch (error) {
     return { range: false, reason: "探测请求失败：" + (error?.message ?? String(error)) };
   }
@@ -932,6 +932,14 @@ export async function runTask(task, sink = emit, options = {}) {
       }
     },
   };
+  /** 暂停/取消：把信号翻成一个不重试的错误，最终会变成 stopped 结果。 */
+  const stopError = () => {
+    const reason = options.signal?.reason === "cancel" ? "cancel" : "pause";
+    const stopping = new Error(reason === "cancel" ? "任务已取消" : "任务已暂停");
+    stopping.code = reason === "cancel" ? "TASK_CANCELED" : "TASK_PAUSED";
+    stopping.noRetry = true;
+    return stopping;
+  };
   const abortPoll = setInterval(() => {
     // 只有取消才硬断在途请求：暂停的语义是让手上的片下完再停，
     // 硬断会被当成网络错误去重试，用户就看到了“暂停之后变成失败”。
@@ -990,10 +998,13 @@ export async function runTask(task, sink = emit, options = {}) {
     let probe;
     await poolRef.current.acquire(poolKeyRef.current);
     try {
-      probe = await probeRange(url, { timeoutMs });
+      probe = await probeRange(url, { timeoutMs, signal: signalAdapter });
     } finally {
       poolRef.current.release(poolKeyRef.current);
     }
+    // 探测期间被取消/暂停：不必再往下走。探测被抬断后 signal 仍为真，
+    // 继续下去只会再发一次请求、再被抬断一次。
+    if (options.signal?.aborted) throw stopError();
     sink({ type: "probe", range: probe.range, status: probe.status ?? null, total: probe.total ?? null });
 
     const total = Number.isFinite(probe.total) && probe.total > 0 ? probe.total : (Number(task.totalBytes) || null);
@@ -1350,14 +1361,7 @@ export async function runTask(task, sink = emit, options = {}) {
           if (failed) throw failed;
           // 暂停/取消：worker 安静退出了，这里必须把信号翻译成结果。
           // 不处理的话“还有分片没写完”会被当成真失败，页面看到的是下载出错。
-          if (options.signal?.aborted) {
-            const stopping = new Error(
-              options.signal.reason === "cancel" ? "任务已取消" : "任务已暂停",
-            );
-            stopping.code = options.signal.reason === "cancel" ? "TASK_CANCELED" : "TASK_PAUSED";
-            stopping.noRetry = true;
-            throw stopping;
-          }
+          if (options.signal?.aborted) throw stopError();
         } catch (error) {
           if (error?.code !== "RANGE_UNAVAILABLE") throw error;
           // 分片写了一半也不能接着拼：关窗、清掉两边，退回单连接重下。

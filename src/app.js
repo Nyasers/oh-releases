@@ -25,11 +25,12 @@
 import { defineApp } from "@hana/app-sdk/server";
 import path from "node:path";
 import { runBackfill } from "./lib/backfill.js";
-import { resolveUrl, safeFileName, SCRATCH_DIR } from "./lib/download.js";
+import { BUILTIN_SOURCES, raceCandidates, safeFileName, SCRATCH_DIR, SOURCE_CDN, SOURCE_GITHUB } from "./lib/download.js";
 import {
   cancelDownload,
   enqueueDownload,
   pauseDownload,
+  raceSources as raceRemote,
   resumeDownload,
   serviceStatus,
   setPoolLimit,
@@ -43,6 +44,7 @@ import {
   MAX_INTERVAL_SEC,
   DEFAULT_INTERVAL_SEC,
   INTERVAL_PRESETS,
+  MAX_MIRRORS,
   STATE_SETTINGS,
   groupUploadEnabled,
   readSettings,
@@ -98,6 +100,16 @@ function codeOf(error, fallback) {
  * 文件内容对不上 sha256、附件本身不存在、磁盘写不进去：重试多少次都是同一个
  * 结果，只白白拖时间与带宽。
  */
+
+/**
+ * 官方 CDN 的首个字节最多等多久。
+ *
+ * 到点还没有任何字节就取消、换 GitHub：两个源各自超时会让总等待翻倍，而卡住
+ * 的源实际上永远不会给数据。只判“有没有动静”，不判速度：弱网下慢但一直在动
+ * 的下载不该被打断。
+ */
+const CDN_STALL_MS = 20000;
+
 const RETRYABLE_CODES = new Set([
   "ECONNRESET",
   "ECONNREFUSED",
@@ -443,39 +455,85 @@ export default defineApp(async (sdk) => {
         const destination = path.join(resolvedDownload, target);
         const scratch = path.join(path.resolve(dataDir), SCRATCH_DIR);
         const stem = tag + "-" + target;
-        const task = {
-          url: resolveUrl(settings.mirror, {
-            owner: REPO_OWNER,
-            repo: REPO_NAME,
+        // 竞速先给出顺序，再按这个顺序下。
+        const chosen = await chooseSource(sdk, { dataDir, settings, tag, asset: target });
+        // 最多试两条：第一条不行再换下一条，不把等待拉成一条长链。
+        const plan = chosen.order.slice(0, 2);
+        if (plan.length && plan[0].id !== SOURCE_CDN) {
+          logInfo("下载源竞速：先走 " + plan[0].id + "（" + tag + "/" + target + "）");
+        }
+
+        let final = null;
+        let usedSource = plan[0].id;
+
+        for (let index = 0; index < plan.length; index += 1) {
+          const candidate = plan[index];
+          usedSource = candidate.id;
+          const task = {
+            url: candidate.url,
+            destination,
+            resultPath: path.join(scratch, stem + ".result.json"),
+            controlPath: path.join(scratch, stem + ".part.json"),
+            expectedSha256: typeof asset.sha256 === "string" ? asset.sha256.toLowerCase() : null,
+            totalBytes: Number.isFinite(asset.size) ? asset.size : null,
+          };
+
+          const enqueued = await enqueueDownload(sdk, dataDir, {
+            key,
             tag,
-            asset: target,
-          }),
-          destination,
-          resultPath: path.join(scratch, stem + ".result.json"),
-          controlPath: path.join(scratch, stem + ".part.json"),
-          expectedSha256: typeof asset.sha256 === "string" ? asset.sha256.toLowerCase() : null,
-          totalBytes: Number.isFinite(asset.size) ? asset.size : null,
-        };
+            name: asset.name,
+            task,
+            // 服务刚起时池是默认值：把用户设的数目带过去，
+            // 不做就会变成“设置里写 20、实际只跑 12”。
+            poolLimit: Number(settings.poolLimit),
+          });
+          jobs.progressDownload(key, {
+            kind: "progress",
+            done: enqueued.download?.done ?? 0,
+            total: enqueued.download?.total ?? undefined,
+            mode: "parallel",
+          });
 
-        const enqueued = await enqueueDownload(sdk, dataDir, {
-          key,
-          tag,
-          name: asset.name,
-          task,
-          // 服务刚起时池是默认值：把用户设的数目带过去，
-          // 不做就会变成“设置里写 20、实际只跑 12”。
-          poolLimit: Number(settings.poolLimit),
-        });
-        jobs.progressDownload(key, {
-          kind: "progress",
-          done: enqueued.download?.done ?? 0,
-          total: enqueued.download?.total ?? undefined,
-          mode: "parallel",
-        });
+          // 卡住不能拖成总等待：到点还没有任何字节就取消，换下一条。
+          // 只判“有没有动静”，不判速度：弱网下慢但一直在动的不该被打断。
+          let stalled = false;
+          let stallTimer = setTimeout(() => {
+            const row = jobs.listDownloads().find((item) => item.key === key);
+            if (!row || row.state !== "running" || (Number(row.done) || 0) > 0) return;
+            stalled = true;
+            logWarn(candidate.id + " 上 " + tag + "/" + target + " 二十秒没有动静，取消并换下一条");
+            cancelDownload(sdk, dataDir, key).catch(() => {});
+          }, CDN_STALL_MS);
+          if (typeof stallTimer.unref === "function") stallTimer.unref();
 
-        // 等这个任务收尾。进度由全局同步器统一转写，这里只关心结局。
-        const final = await waitForTerminal(key);
+          try {
+            final = await waitForTerminal(key);
+          } finally {
+            clearTimeout(stallTimer);
+            stallTimer = null;
+          }
+
+          if (final.state === "completed") break;
+
+          /**
+           * 这一条不行就换下一条。
+           *
+           * 各条是同一份产物，校验还是同一把 sha256，换源不降低安全性。只在
+           * 可重试的失败上换（网络类、卡住）：sha256 对不上、磁盘写不进去这类
+           * 换一条也一样。半成品留着继续用，最终仍由 sha256 判定。
+           */
+          const networkFailure =
+            final.state === "failed" &&
+            isRetryableFailure({ code: final.error?.code, error: final.error?.message });
+          if (index + 1 >= plan.length || !(stalled || networkFailure)) break;
+          const reason = stalled ? "二十秒没有数据" : (final.error?.message ?? "未知失败");
+          logWarn(candidate.id + " 下载 " + tag + "/" + target + " 失败（" + reason + "），换下一条");
+        }
+
         const ok = final.state === "completed";
+        // 失败时说清是哪个源：用户看到的“下载失败”可能已经是两个源都试过了。
+        const sourceLabel = labelOfSource(usedSource);
+        const failureText = ok ? null : sourceLabel + "下载失败：" + (final.error?.message ?? "下载中断");
         if (ok) {
           jobs.finishDownload(key, {
             ok: true,
@@ -483,13 +541,13 @@ export default defineApp(async (sdk) => {
             bytes: final.done,
             sha256: null,
             verified: final.verified,
-            mirror: "mirror",
+            source: usedSource,
           });
         } else {
           jobs.finishDownload(key, {
             ok: false,
             code: final.error?.code ?? "DOWNLOAD_FAILED",
-            error: final.error?.message ?? "下载中断",
+            error: failureText,
           });
         }
         emitEvent("oh-releases:download", {
@@ -497,14 +555,15 @@ export default defineApp(async (sdk) => {
           tag,
           name: asset.name,
           source,
-          error: ok ? null : (final.error?.message ?? null),
+          usedSource,
+          error: failureText,
         });
         return {
           ok,
           path: final.path ?? null,
           bytes: final.done ?? null,
           verified: final.verified === true,
-          error: ok ? null : (final.error?.message ?? "下载未完成"),
+          error: failureText,
           code: ok ? null : (final.error?.code ?? "DOWNLOAD_FAILED"),
         };
       } catch (error) {
@@ -1582,12 +1641,13 @@ export default defineApp(async (sdk) => {
             autoDownload: settings.autoDownload,
             autoDownloadSuffixes: settings.autoDownloadSuffixes,
             downloadDir: settings.downloadDir,
-            mirror: settings.mirror,
-            mirrorProbe: settings.mirrorProbe,
+            mirrors: settings.mirrors,
             group: settings.group,
             groupEnabled: groupUploadEnabled(settings),
           },
           downloadPath: downloadsDir(),
+          // 竞速结果：哪组候选、谁胜出、样本带宽。页面不展示，排错时用得上。
+          race: raceSnapshot(),
           platform: process.platform,
         });
       }),
@@ -1661,7 +1721,10 @@ export default defineApp(async (sdk) => {
             minIntervalSec: MIN_INTERVAL_SEC,
             maxIntervalSec: MAX_INTERVAL_SEC,
             defaultIntervalSec: DEFAULT_INTERVAL_SEC,
+            maxMirrors: MAX_MIRRORS,
           },
+          // 固定两条的模板由这里给：页面不自己拼一份地址，改模板只改一处。
+          builtinSources: BUILTIN_SOURCES,
           downloadPath: downloadsDir(),
           // 供页面上的“恢复默认”用：默认落点是 App 自己算出来的，不该让界面
           // 再拼一份同样的路径逻辑。
@@ -1957,25 +2020,21 @@ export default defineApp(async (sdk) => {
     );
 
     app.post(
-      "/mirror-probe",
+      "/race",
       route(async (c) => {
         const body = (await readJson(c)) ?? {};
-        const settings = currentSettings();
         const tag = typeof body.tag === "string" && body.tag ? body.tag : null;
         const name = typeof body.name === "string" && body.name ? body.name : null;
         if (!tag || !name) {
-          return fail(c, 400, "TARGET_REQUIRED", "探测需要一个真实的 tag 与附件名");
+          return fail(c, 400, "TARGET_REQUIRED", "竞速需要一个真实的 tag 与附件名");
         }
-        // 探的是当前生效的那一条（空串即直连 GitHub）。
-        const probe = await probeMirror(sdk, {
-          mirror: settings.mirror,
-          owner: REPO_OWNER,
-          repo: REPO_NAME,
-          tag,
-          asset: name,
+        const settings = currentSettings();
+        const raced = await chooseSource(sdk, { dataDir, settings, tag, asset: name });
+        return c.json({
+          ok: true,
+          order: raced.order.map((item) => item.id),
+          measured: raced.measured ?? null,
         });
-        const saved = writeSettings(store, { ...settings, mirrorProbe: probe.probe });
-        return c.json({ ok: true, probe, mirror: saved.mirror, mirrorProbe: saved.mirrorProbe });
       }),
     );
 
@@ -2034,36 +2093,183 @@ export default defineApp(async (sdk) => {
     });
 });
 
-/** 探测当前生效的下载源：发一个字节的 Range 请求，看是否 206 + content-range。 */
-async function probeMirror(sdk, { mirror, owner, repo, tag, asset }) {
-  const url = resolveUrl(mirror, { owner, repo, tag, asset });
-  const checkedAt = nowMs();
+/** 源 id → 人话。mirror:0 这类按序号说。 */
+function labelOfSource(id) {
+  if (id === SOURCE_CDN) return "官方 CDN";
+  if (id === SOURCE_GITHUB) return "GitHub";
+  const match = /^mirror:(\d+)$/.exec(String(id ?? ""));
+  return match ? "镜像 " + (Number(match[1]) + 1) : "下载源";
+}
+
+/**
+ * 竞速取样：每条源开四路、每路 512 KiB。
+ *
+ * 不用单连接取样：实测同一个 CDN 单连接 0.84 MB/s、四连接聚合 1.45 MB/s，而另一条
+ * 源单连接 0.35、四连接 2.06 —— 单连接会把两条的地位弄反。下载器本来就是分片并发，
+ * 取样就得按并发的形态量。
+ */
+const RACE_CONNECTIONS = 4;
+const RACE_SAMPLE_BYTES = 512 * 1024;
+/** 单条候选的竞速时限。 */
+const RACE_TIMEOUT_MS = 8000;
+/** 竞速结果缓存多久：同一组源十分钟内不再重测。 */
+const RACE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const raceCache = new Map();
+
+/**
+ * 从一条源拉一段样本（一路连接），读到预期字节或流结束为止。
+ */
+async function readSample(sdk, url, start, length) {
   try {
     const response = await sdk.network.fetch(url, {
       method: "GET",
-      headers: { range: "bytes=0-1023" },
-      timeoutMs: 15000,
+      headers: { range: `bytes=${start}-${start + length - 1}` },
+      timeoutMs: RACE_TIMEOUT_MS,
     });
-    const contentRange = typeof response.headers?.get === "function"
-      ? response.headers.get("content-range")
-      : null;
-    const supportsRange = response.status === 206 && Boolean(contentRange);
-    // 把响应体排空，别占着连接。
-    try {
-      await response.arrayBuffer();
-    } catch {
-      // 读不掉就算了：探测结果已经拿到。
+    if (response.status !== 200 && response.status !== 206) {
+      try {
+        await response.arrayBuffer();
+      } catch {
+        // 读不掉就算了。
+      }
+      return { ok: false, status: response.status, error: "HTTP " + response.status };
     }
-    return {
-      url,
-      status: response.status,
-      probe: { state: response.ok || response.status === 206 ? "reachable" : "unreachable", supportsRange, checkedAt },
-    };
+    const reader = response.body && typeof response.body.getReader === "function" ? response.body.getReader() : null;
+    if (!reader) {
+      try {
+        await response.arrayBuffer();
+      } catch {
+        // 同上。
+      }
+      return { ok: false, status: response.status, error: "响应没有流" };
+    }
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value?.byteLength ?? 0;
+      if (bytes >= length) break;
+    }
+    try {
+      await reader.cancel();
+    } catch {
+      // 已经关了。
+    }
+    return { ok: true, bytes };
   } catch (error) {
-    return {
-      url,
-      status: null,
-      probe: { state: "unreachable", supportsRange: null, checkedAt, error: messageOf(error) },
-    };
+    return { ok: false, error: messageOf(error) };
   }
+}
+
+/**
+ * 测一条源的并发带宽。
+ *
+ * 四路同时拉，算聚合吞吐。任一路失败就当这条源不可用：404 或连接被拒时，
+ * 另外几路也没意义。
+ */
+async function measureSource(sdk, candidate) {
+  const started = nowMs();
+  const parts = await Promise.all(
+    Array.from({ length: RACE_CONNECTIONS }, (_, index) =>
+      readSample(sdk, candidate.url, index * RACE_SAMPLE_BYTES, RACE_SAMPLE_BYTES),
+    ),
+  );
+  const failed = parts.find((part) => !part.ok);
+  if (failed) {
+    return { ok: false, status: failed.status, error: failed.error, ms: Math.max(1, nowMs() - started) };
+  }
+  const bytes = parts.reduce((sum, part) => sum + part.bytes, 0);
+  const ms = Math.max(1, nowMs() - started);
+  return { ok: true, bytes, ms, bps: Math.round((bytes * 1000) / ms) };
+}
+
+/**
+ * 多源竞速：同一份文件的所有线路同时起跑，快的排前面。
+ *
+ * 返回的 order 是完整队列：先测得的按带宽降序，失败或没测出来的接在后面。
+ * 下载先试 order[0]，不行再试下一条。代价是每组候选（十分钟内第一次）多拉
+ * 几份样本，结果按候选集合缓存。
+ */
+async function raceSources(sdk, { dataDir, candidates, poolLimit }) {
+  const key = candidates.map((item) => item.id).join(">");
+  const cached = raceCache.get(key);
+  if (cached && nowMs() - cached.at < RACE_CACHE_TTL_MS) {
+    const order = (cached.order ?? [])
+      .map((id) => candidates.find((item) => item.id === id))
+      .filter(Boolean);
+    // 用户刚改过镜像列表时 ids 对不上，缓存作废。
+    if (order.length === candidates.length) return { order, ok: true, cached: true };
+  }
+
+  let measured;
+  try {
+    // 交给常驻服务测：它用与下载相同的 http 栈。
+    const results = await raceRemote(
+      sdk,
+      dataDir,
+      candidates.map((item) => ({ id: item.id, url: item.url })),
+      { poolLimit },
+    );
+    measured = candidates.map((candidate) => {
+      const hit = results.find((item) => item.id === candidate.id);
+      return { ...candidate, ...(hit ?? { ok: false, error: "没有结果" }) };
+    });
+  } catch (error) {
+    // 服务起不来（授权、端口被占）：退回 AppHost 自己测。数值不代表下载通道，
+    // 但各条在同一条件下比，排序仍能说明问题。
+    measured = await Promise.all(
+      candidates.map(async (candidate) => ({ ...candidate, ...(await measureSource(sdk, candidate)) })),
+    );
+  }
+
+  const usable = measured.filter((item) => item.ok && item.bps > 0);
+  usable.sort((a, b) => b.bps - a.bps);
+  const rest = measured.filter((item) => !usable.includes(item));
+  // 一条都没测出来时保持原顺序（官方 CDN 在前），让下载去报真实错误。
+  const order = usable.length ? [...usable, ...rest] : candidates;
+
+  raceCache.set(key, {
+    at: nowMs(),
+    order: order.map((item) => item.id),
+    measured: measured.map((item) => ({ id: item.id, ok: item.ok, bps: item.bps ?? null })),
+  });
+  return { order, ok: usable.length > 0, measured };
+}
+
+/** 竞速缓存快照，供 /state 诊断：为什么会先走某个源。 */
+function raceSnapshot() {
+  const out = [];
+  for (const [key, value] of raceCache) {
+    out.push({ candidates: key, order: value.order ?? null, at: value.at, measured: value.measured ?? null });
+  }
+  return out;
+}
+
+/**
+ * 决定这一份文件从哪下。
+ *
+ * 候选是官方 CDN、GitHub，以及用户加的镜像。竞速给出顺序，下载按序尝试。
+ * CDN 上没有这个版本时它会 404，样本拉不回来，自然排到后面。
+ */
+async function chooseSource(sdk, { dataDir, settings, tag, asset }) {
+  const candidates = raceCandidates({
+    mirrors: settings.mirrors,
+    owner: REPO_OWNER,
+    repo: REPO_NAME,
+    tag,
+    asset,
+  });
+  const raced = await raceSources(sdk, {
+    dataDir,
+    candidates,
+    poolLimit: Number(settings.poolLimit),
+  });
+  return {
+    order: raced.order,
+    source: raced.order[0].id,
+    url: raced.order[0].url,
+    raced: true,
+    measured: raced.measured,
+  };
 }
