@@ -194,12 +194,43 @@ const readBody = (req) =>
     req.on("error", () => resolve({}));
   });
 
+const readJson = readBody;
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   const route = url.pathname.replace(/\/+$/, "") || "/";
   const key = url.searchParams.get("key") ?? "";
 
   try {
+    // ---- OneBot 12 转发 ----
+    // App 进程建不了出站连接，协议端的动作调用就由这里代发。
+    // 每次请求自带 url / token，不在进程里存状态：换了端口或重签凭证
+    // 也不需要重启这个服务。
+    if (route === "/onebot/call" && req.method === "POST") {
+      const body = await readJson(req);
+      const target = String(body?.url ?? "");
+      const token = String(body?.token ?? "");
+      if (!target) return json(res, 400, { ok: false, error: "url_required" });
+      const payload = JSON.stringify({ action: body?.action ?? "", params: body?.params ?? {}, echo: body?.echo ?? null });
+      try {
+        const upstream = await fetch(target, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
+          body: payload,
+          signal: AbortSignal.timeout(Number(body?.timeoutMs) || 30000),
+        });
+        const text = await upstream.text();
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, status: upstream.status, body: text }));
+      } catch (error) {
+        json(res, 200, { ok: false, error: "upstream_failed", message: String(error?.message ?? error) });
+      }
+      return;
+    }
+
     if (route === "/status" && req.method === "GET") {
       return json(res, 200, {
         ok: true,

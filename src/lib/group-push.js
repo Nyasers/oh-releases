@@ -1,0 +1,861 @@
+/**
+ * src/lib/group-push.js — 把某个版本的安装包传到 QQ 群的编排。
+ *
+ * 一段完整的发版推送有四步，每一步都可能失败，失败点不同、下一步也不同：
+ *
+ *   1. 本地要有文件    —— 没下过就先下（复用下载队列，不另开一条）
+ *   2. 入队            —— 拿 job_id，这之后协议端在后台传，不再占用本 App
+ *   3. 轮询进度        —— 每 2 秒问一次，直到 done / failed / canceled
+ *   4. 群里发一句话    —— 只在真的有文件传上去时发，避免重复吆喝
+ *
+ * 状态落库（group_uploads 表），因为轮询会跨很多秒、App 也可能在中途重载；
+ * 页面读库就知道每一份到哪一步了。
+ *
+ * 这里的依赖全部由调用方注入（sdk、store、下载、日志），所以离线也能跑测试，
+ * 不必连真实的 QQ。
+ */
+import { describeAsset, releaseUrl } from "./upstream.js";
+import { groupUploadEnabled } from "./settings.js";
+import {
+  listGroupFiles,
+  probeService,
+  resolveFolder,
+  sendGroupForward,
+  sendGroupText,
+  startUpload,
+  uploadJob,
+} from "./group.js";
+
+/** 进度轮询间隔：协议端的进度按已发送字节回报，2 秒够用又不吵。 */
+const POLL_INTERVAL_MS = 2000;
+
+/** 单个文件最长等多久。150 MB 安装包在慢链路上也要几分钟，给足 45 分钟。 */
+const UPLOAD_TIMEOUT_MS = 45 * 60 * 1000;
+
+/** 轮询本身失败的容忍次数：服务端偶发一次 502 不代表这次上传失败了。 */
+const POLL_FAILURES_TOLERATED = 5;
+
+/** 按后缀挑出要传的附件。规则与自动下载一致：后缀决定这是什么。 */
+export function pickAssetsBySuffix(assets, suffixes) {
+  const wanted = new Set(Array.isArray(suffixes) ? suffixes : []);
+  if (wanted.size === 0) return [];
+  return (assets || []).filter((asset) => {
+    if (!asset || typeof asset.name !== "string" || !asset.name) return false;
+    const described = describeAsset(asset.name, asset.size);
+    if (!described.downloadable) return false;
+    return wanted.has(described.suffix);
+  });
+}
+
+/** 终态：这些状态不会再变，继续轮询没有意义。 */
+const TERMINAL = new Set(["done", "failed", "canceled", "unknown"]);
+
+/** 变更类型的显示顺序与名字。与 digest 里的 kind 一一对应。 */
+const KIND_ORDER = ["feature", "fix", "improvement", "migration"];
+const KIND_LABEL = { feature: "新功能", fix: "修复", improvement: "改进", migration: "迁移" };
+
+/** 资产分类，与卡片页那三组一致：双击能装的 / 解压能用的 / 其余配套件。 */
+const INSTALLER_SUFFIXES = new Set(["exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage"]);
+const ARCHIVE_SUFFIXES = new Set(["zip", "tgz", "tar", "7z", "gz", "xz"]);
+
+/** 单个节点最多多少字。节点就是一整条消息，太长在手机客户端会被截断。 */
+const NODE_TEXT_MAX = 3000;
+
+/** 一条变更的概括最多多少字：卡片上只放一句，细节在 Release 页面里。 */
+const ITEM_BRIEF_MAX = 160;
+
+/** digest 里的文案是 { zh, en }；中文优先，认不出就用空串。 */
+function pickZh(value) {
+  if (typeof value === "string") return value.trim();
+  if (value && typeof value === "object" && typeof value.zh === "string") return value.zh.trim();
+  return "";
+}
+
+/** 超长就截断，不把多字节字符切一半。 */
+function clampText(text, max) {
+  const value = String(text ?? "");
+  if (value.length <= max) return value;
+  return value.slice(0, max - 1) + "…";
+}
+
+/** ISO 时间 → “2026-11-07 16:44”（本机时区）。解析不出来返回 null。 */
+export function formatPublished(iso) {
+  const ms = Date.parse(String(iso ?? ""));
+  if (!Number.isFinite(ms)) return null;
+  const at = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    at.getFullYear() + "-" + pad(at.getMonth() + 1) + "-" + pad(at.getDate()) +
+    " " + pad(at.getHours()) + ":" + pad(at.getMinutes())
+  );
+}
+
+/** 一组文件名的最长公共前缀。 */
+function commonPrefix(names) {
+  const list = Array.isArray(names) ? names.filter((n) => typeof n === "string" && n) : [];
+  if (list.length === 0) return "";
+  let prefix = list[0];
+  for (const name of list) {
+    let i = 0;
+    while (i < prefix.length && i < name.length && prefix[i] === name[i]) i += 1;
+    prefix = prefix.slice(0, i);
+    if (!prefix) break;
+  }
+  return prefix;
+}
+
+/** 字节数 → “390.5 MB”。0 或非法值返回 null。 */
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = n;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return (unit === 0 ? Math.round(value).toString() : value.toFixed(1)) + " " + units[unit];
+}
+
+/**
+ * 从文件名里切出「类型名」：去掉产品名与版本号，只留平台、架构与扩展名。
+ *
+ * HanaAgent-1.6.20-beta-Linux-amd64.deb → Linux-amd64.deb
+ * 按版本号切，单个文件也能用，不依赖同类文件的公共前缀。切不出来返回 null。
+ */
+function typeNameOf(name, version) {
+  const full = String(name ?? "");
+  const v = String(version ?? "").trim().replace(/^v/i, "");
+  if (!v) return null;
+  const idx = full.toLowerCase().indexOf(v.toLowerCase());
+  if (idx < 0) return null;
+  const rest = full.slice(idx + v.length).replace(/^[-_.]+/, "");
+  return rest.length >= 4 && !rest.startsWith(".") ? rest : null;
+}
+
+/** ISO 时间 → unix 秒。合并转发的节点时间要的是秒，不是毫秒。 */
+/** 上一版的 tag：版本记录里没有就退回 digest 里那份。 */
+function previousTagOf(version, detail) {
+  const value = version?.previousTag ?? detail?.previousTag ?? null;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function unixSeconds(iso) {
+  const ms = Date.parse(String(iso ?? ""));
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+/**
+ * 把一个版本摊成合并转发的节点，也就是卡片页的纯文字版。
+ *
+ * 一条变更一个节点，就是卡片页的纯文字版：
+ *   1. 每条变更：`[新功能] 标题` 一行，下面跟它的一句概括
+ *   2. Release 链接：这一版在 GitHub 上的页面
+ *   3. 最后是 Assets：**实际上传成功的那几份**，按 SHA256SUMS.txt 的格式逐条列出
+ *
+ * 概括只取一条，不再拼补充说明：合并转发卡的节点在手机上一屏只放得下两三行，
+ * 细节留给 Release 页面。
+ *
+ * 顺序照 digest 给的原样，不按类型重排——卡片页就是这个顺序。
+ *
+ * 作者就是机器人自己：每个节点的 name 都写它的昵称，不拿这个字段做表述。手机端会拿
+ * uin 去解析真实昵称，桌面端读 name——两边显示的本来就是同一个名字。版本号由卡片标题
+ * 带着，发布时间由卡片顶部带着，正文里两样都不重复。
+ *
+ * 每个节点的时间都写成这一版的发布时间，而不是转发的发送时间：这张卡讲的是那一版
+ * 什么时候发的，不是我们什么时候补发的。
+ */
+export function buildSummaryNodes({
+  tag,
+  version,
+  publishedAt,
+  summary,
+  items,
+  senderName,
+  senderUin,
+}) {
+  const uin = Number(senderUin) || 0;
+  const label = version ? version : tag;
+  const name = String(senderName ?? "HanaAgent").slice(0, 40);
+  const list = Array.isArray(items) ? items : [];
+  const nodes = [];
+  // 节点的发送时间统一用这一版的发布时间。缺时间就不填，协议端会用自己的当前时间。
+  const stamp = unixSeconds(publishedAt);
+  const at = stamp ? { time: stamp } : {};
+  const push = (text) => {
+    const line = String(text ?? "").trim();
+    if (line) nodes.push({ name, uin, ...at, text: clampText(line, NODE_TEXT_MAX) });
+  };
+
+  // ---- 开头先讲一句这版干了什么
+  // 卡片顶部已经显示这一版的时间，正文里不再重复。
+  const brief = pickZh(summary);
+  if (brief) push(brief);
+
+  // ---- 一条变更一个节点：类型标签 + 条目标题，下面跟它的一句概括
+  // 顺序照 digest 里给的来，不按类型重排——卡片页就是那个顺序。
+  for (const item of list) {
+    if (!item) continue;
+    const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
+    const title = pickZh(item.title);
+    const lines = ["[" + kindLabel + "]" + (title ? " " + title : "")];
+    const itemBrief = pickZh(item.summary);
+    if (itemBrief) lines.push(clampText(itemBrief, ITEM_BRIEF_MAX));
+    push(lines.join("\n"));
+  }
+
+  // ---- 收尾：这一版在 GitHub 上的页面。裸链接在 QQ 里会自动变成可点的蓝色链接，
+  // 跟在明细后面，让人读完条表就知道点哪儿看全部细节。
+  const tagText = typeof tag === "string" ? tag.trim() : "";
+  if (tagText) push("完整更新日志：\n" + releaseUrl(tagText));
+
+  return nodes;
+}
+
+/**
+ * 文件卡：只放安装包本体。
+ *
+ * 有 file_id 与 md5 的，节点里放文件本体（合并转发里就是可点开下载的文件条目），
+ * 正文留一行 SHA256SUMS 当退路与校验；缺这两样的退回纯文字。
+ * 摘要与变更不在这里重复，那是摘要卡的事。
+ */
+export function buildFileNodes({ publishedAt, files, senderName, senderUin }) {
+  const uin = Number(senderUin) || 0;
+  const name = String(senderName ?? "HanaAgent").slice(0, 40);
+  const nodes = [];
+  // 节点时间同样用这一版的发布时间。
+  const stamp = unixSeconds(publishedAt);
+  const at = stamp ? { time: stamp } : {};
+  const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
+  for (const file of uploaded) {
+    const line = file.sha256 ? String(file.sha256) + "  " + file.name : file.name;
+    if (file.file_id && file.md5) {
+      nodes.push({
+        name,
+        uin,
+        ...at,
+        text: clampText(line, NODE_TEXT_MAX),
+        segments: [{ type: "file", data: { file_id: file.file_id, name: file.name, size: Number(file.size) || 0, md5: file.md5 } }],
+      });
+      continue;
+    }
+    nodes.push({ name, uin, ...at, text: clampText(line, NODE_TEXT_MAX) });
+  }
+  // CHECKSUMS：把 SHA256SUMS 一并带上。文件条目负责下载，这一节负责核对。
+  const sums = uploaded
+    .filter((file) => typeof file.sha256 === "string" && file.sha256)
+    .map((file) => String(file.sha256) + "  " + file.name);
+  if (sums.length) {
+    nodes.push({ name, uin, ...at, text: clampText("SHA256SUMS\n" + sums.join("\n"), NODE_TEXT_MAX) });
+  }
+  return nodes;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 正在跑的上传超过这么久没更新，就当它断了（进程重启、任务被队列淘汰）。 */
+export const STALE_UPLOAD_MS = 15 * 60 * 1000;
+
+/**
+ * 把“看着还在传、其实已经没人推着”的记录改成失败。
+ *
+ * App 重载、协议端重启都会把轮询链断掉，而那些行会永远停在 preparing /
+ * uploading：页面上转圈不动，自动流程也不会重跑它。启动时与每次读状态前扫
+ * 一遍，让它们变成可重试的 failed。
+ */
+export function sweepStaleUploads(store, { now = Date.now(), maxAgeMs = STALE_UPLOAD_MS } = {}) {
+  const rows = store.listGroupUploads(200);
+  let changed = 0;
+  for (const row of rows) {
+    if (row.state !== "preparing" && row.state !== "uploading") continue;
+    const stamp = Number(row.updatedAt ?? 0);
+    if (Number.isFinite(stamp) && now - stamp < maxAgeMs) continue;
+    store.saveGroupUpload({
+      ...row,
+      state: "failed",
+      error: "上传中断（进程重启或任务丢失），可以重试",
+      updatedAt: now,
+    });
+    changed += 1;
+  }
+  return changed;
+}
+
+/**
+ * @param {object} deps
+ * @param {object} deps.sdk         宿主上下文（发服务请求、写日志）
+ * @param {object} deps.store       库
+ * @param {Function} deps.getSettings 读当前设置
+ * @param {Function} deps.ensureLocalFile ({ tag, name }) => { ok, path, error, verified }
+ * @param {Function} [deps.onEvent] (type, payload) => void  推给页面的进度事件
+ * @param {Function} [deps.log]     (message) => void
+ */
+export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, isDownloaded, onEvent, log }) {
+  const emit = typeof onEvent === "function" ? onEvent : () => {};
+  const warn = typeof log === "function" ? log : () => {};
+
+  /** 同一个文件不要同时传两次：页面点了按钮，自动流程也可能同时到了这里。 */
+  const inflight = new Map();
+
+  function describeGroup() {
+    const settings = getSettings();
+    const group = settings.group || {};
+    return { settings, group, enabled: groupUploadEnabled(settings) };
+  }
+
+  /** 写一行状态，并推一条事件。库里写失败不该让上传流程断掉。 */
+  function record(patch) {
+    try {
+      const saved = store.saveGroupUpload(patch);
+      return saved;
+    } catch (error) {
+      warn("群上传状态没写进库：" + (error && error.message ? error.message : String(error)));
+      return null;
+    }
+  }
+
+  /** 进度事件：页面据此刷新列表，不必自己轮询。 */
+  function progressEvent(tag, name, state, extra) {
+    emit("oh-releases:group-upload", { tag, name, state, ...(extra || {}) });
+  }
+
+  /**
+   * 轮询一个任务到终态。
+   *
+   * 轮询请求本身失败（服务端抖一下、App 刚好被重载）不该把任务判死：任务还在
+   * 协议端跑，隔一会儿再问就是了。连续失败到上限才认输。
+   */
+  async function pollUntilTerminal({ jobId, tag, name, groupId }) {
+    const deadline = Date.now() + UPLOAD_TIMEOUT_MS;
+    let failures = 0;
+    let last = null;
+    for (;;) {
+      if (Date.now() > deadline) {
+        return { state: "failed", error: "等待上传结果超时（" + Math.round(UPLOAD_TIMEOUT_MS / 60000) + " 分钟）" };
+      }
+      const job = await uploadJob(sdk, jobId);
+      if (!job.ok) {
+        failures += 1;
+        if (failures >= POLL_FAILURES_TOLERATED) {
+          return { state: "failed", error: "查上传进度失败：" + (job.message ?? job.code ?? "未知错误") };
+        }
+        await sleep(POLL_INTERVAL_MS);
+        continue;
+      }
+      failures = 0;
+      last = job;
+      if (job.state === "running" || job.state === "queued") {
+        record({
+          tag,
+          name,
+          groupId,
+          state: "uploading",
+          jobId,
+          sent: job.sent,
+          total: job.total,
+          updatedAt: Date.now(),
+        });
+        progressEvent(tag, name, "uploading", { sent: job.sent, total: job.total });
+      }
+      if (TERMINAL.has(job.state)) return job;
+      await sleep(POLL_INTERVAL_MS);
+    }
+  }
+
+  /**
+   * 文件夹名字 → id。
+   *
+   * 同一轮发版里多个文件共用一个目录，不该每份都去列一次根目录。成功的结果
+   * 缓在内存里（目录名不常变），失败不缓存：用户可能刚在 QQ 里把文件夹建好。
+   */
+  let folderCache = null;
+  async function folderFor(group) {
+    const wanted = String(group.folder ?? "").trim();
+    if (!wanted) return { ok: true, folderId: null, name: "" };
+    if (folderCache && folderCache.groupId === String(group.id) && folderCache.name === wanted) {
+      return folderCache.result;
+    }
+    const resolved = await resolveFolder(sdk, group.id, wanted);
+    if (resolved.ok) {
+      folderCache = { groupId: String(group.id), name: wanted, result: resolved };
+    }
+    return resolved;
+  }
+
+  /**
+   * 群里现有的文件名。一次发版里多份文件共用一份清单，传完一份就作废。
+   *
+   * 拿不到就返回 null：这时候调用方应该回到“信本地记账”，而不是当作群里没有。
+   */
+  let remoteCache = null;
+  async function remoteNames(group, { fresh = false } = {}) {
+    const folder = await folderFor(group);
+    if (!folder.ok) return null;
+    const key = String(group.id) + "/" + String(folder.folderId ?? "");
+    if (!fresh && remoteCache && remoteCache.key === key) return remoteCache.names;
+    const names = await listGroupFiles(sdk, group.id, folder.folderId ?? null);
+    if (names) remoteCache = { key, names };
+    return names;
+  }
+
+  /** 这份文件在群里到底在不在。true / false / null（问不到）。 */
+  async function remoteHas(group, name) {
+    const names = await remoteNames(group);
+    return names ? names.has(name) : null;
+  }
+
+  /**
+   * 传一份文件。
+   *
+   * force 为真时即便库里记着 done 也重传：用户在页面上明确点了这一份，说明他
+   * 想要群里再有一份（协议端会把同名文件标成 existed，不会真的重复占空间）。
+   */
+  async function pushAsset(tag, name, { source = "manual", force = false } = {}) {
+    const { group, enabled } = describeGroup();
+    if (!enabled) {
+      return { ok: false, code: "GROUP_DISABLED", message: "还没有选群，或者一份安装包都没勾" };
+    }
+    const key = tag + "/" + name;
+    if (inflight.has(key)) return { ok: true, started: false, already: true, key, message: "这份文件正在传" };
+
+    const existing = store.getGroupUpload(tag, name);
+    const sameGroupDone = Boolean(existing) && existing.state === "done" && String(existing.groupId) === String(group.id);
+    // 到底传过没有，看群里有没有这份文件，不看本地记账：记账会被换群、清理、
+    // 重装弄乱，而群文件是实打实的。问不到时才退回信记账。
+    const wasPresent = await remoteHas(group, name);
+    if (!force && (wasPresent === true || (wasPresent === null && sameGroupDone))) {
+      // 幂等：群里已经有这份，就把它的 file_id / md5 / size 一并带回去，
+      // 让跳过的那份也能进文件段，而不是退回纯文字。
+      const names = wasPresent === true ? await remoteNames(group) : null;
+      const info = names ? names.get(name) : null;
+      return {
+        ok: true,
+        skipped: "already-uploaded",
+        tag,
+        name,
+        fileId: info?.fileId ?? existing?.fileId ?? null,
+        md5: info?.md5 ?? null,
+        fileSize: info?.size ?? null,
+        wasPresent: true,
+      };
+    }
+
+    const attempts = (existing && String(existing.groupId) === String(group.id) ? existing.attempts : 0) + 1;
+    record({
+      tag,
+      name,
+      groupId: group.id,
+      state: "preparing",
+      attempts,
+      error: null,
+      updatedAt: Date.now(),
+    });
+    progressEvent(tag, name, "preparing", {});
+
+    const work = (async () => {
+      // 1. 本地文件
+      const local = await ensureLocalFile({ tag, name });
+      if (!local || local.ok !== true) {
+        const message = (local && local.message) || "拿不到本地文件";
+        record({
+          tag,
+          name,
+          groupId: group.id,
+          state: "failed",
+          attempts,
+          error: message,
+          updatedAt: Date.now(),
+        });
+        progressEvent(tag, name, "failed", { error: message });
+        return { ok: false, code: "LOCAL_FILE_UNAVAILABLE", message, tag, name };
+      }
+
+      // 2. 目录：设置里填了群文件夹就先把它解成 id（不存在时试一次新建）
+      const folder = await folderFor(group);
+      if (!folder.ok) {
+        record({
+          tag,
+          name,
+          groupId: group.id,
+          state: "failed",
+          attempts,
+          error: folder.message,
+          updatedAt: Date.now(),
+        });
+        progressEvent(tag, name, "failed", { error: folder.message });
+        return { ok: false, code: folder.code ?? "FOLDER_UNAVAILABLE", message: folder.message, tag, name };
+      }
+
+      // 3. 入队
+      const started = await startUpload(sdk, {
+        groupId: group.id,
+        file: local.path,
+        name,
+        folder: folder.folderId,
+      });
+      if (!started.ok) {
+        const message = started.message ?? "上传没能开始";
+        record({
+          tag,
+          name,
+          groupId: group.id,
+          state: "failed",
+          attempts,
+          error: message,
+          updatedAt: Date.now(),
+        });
+        progressEvent(tag, name, "failed", { error: message });
+        return { ok: false, code: started.code ?? "UPLOAD_START_FAILED", message, tag, name };
+      }
+      record({
+        tag,
+        name,
+        groupId: group.id,
+        state: "uploading",
+        jobId: started.jobId,
+        total: started.total,
+        attempts,
+        error: null,
+        updatedAt: Date.now(),
+      });
+      progressEvent(tag, name, "uploading", { jobId: started.jobId, total: started.total });
+
+      // 4. 等它跑完
+      const job = await pollUntilTerminal({ jobId: started.jobId, tag, name, groupId: group.id });
+      if (job.state === "done") {
+        const fileId = job.result && typeof job.result.file_id === "string" ? job.result.file_id : null;
+        const md5 = job.result && typeof job.result.md5 === "string" ? job.result.md5 : null;
+        const fileSize = job.result && Number.isFinite(Number(job.result.file_size)) ? Number(job.result.file_size) : null;
+        record({
+          tag,
+          name,
+          groupId: group.id,
+          state: "done",
+          jobId: started.jobId,
+          fileId,
+          sent: job.sent,
+          total: job.total,
+          attempts,
+          error: null,
+          updatedAt: Date.now(),
+        });
+        progressEvent(tag, name, "done", { fileId });
+        remoteCache = null;
+        return { ok: true, tag, name, fileId, md5, fileSize, source, existed: job.result?.existed === true, wasPresent };
+      }
+      const message =
+        job.error ??
+        (job.state === "canceled" ? "上传被取消" : job.state === "unknown" ? "协议端已经不认识这个任务（可能重启过）" : "上传失败");
+      record({
+        tag,
+        name,
+        groupId: group.id,
+        state: "failed",
+        jobId: started.jobId,
+        sent: job.sent,
+        total: job.total,
+        attempts,
+        error: message,
+        updatedAt: Date.now(),
+      });
+      progressEvent(tag, name, "failed", { error: message });
+      return { ok: false, code: "UPLOAD_FAILED", message, tag, name };
+    })();
+
+    inflight.set(key, work);
+    try {
+      return await work;
+    } finally {
+      inflight.delete(key);
+    }
+  }
+
+  /** 机器人自己的 uin 与昵称：合并转发的节点只能挂它。 */
+  let selfCache = null;
+  async function resolveSelf() {
+    if (selfCache && selfCache.uin > 0) return selfCache;
+    const probe = await probeService(sdk);
+    selfCache = { uin: Number(probe.uin) || 0, nickname: probe.nickname || "HanaAgent" };
+    return selfCache;
+  }
+
+  /**
+   * 在群里讲一遍新版。
+   *
+   * 一条合并转发：标题与摘要、各类变更、最后是 Assets（只列真传上去的那几份）。
+   * 传得上的文件放文件本体，合并转发里就是可点开下载的条目；带不上 file_id/md5 的退回纯文字。
+   * 作者就是机器人自己，不去编造昵称。
+   *
+   * 拿不到自己的 uin、或转发被拒时退成普通消息，不让这一轮悄无声息。
+   */
+  /**
+   * 摘要卡：这一版改了什么。检测到更新就先发它，不等人把文件传完。
+   *
+   * 一版只发一次（group_summary 记账），force 才重发。拿不到 uin 或转发被拒时
+   * 退成逐条正文。
+   */
+  async function announceSummary(version, { group, force = false } = {}) {
+    const target = group ?? describeGroup().group;
+    const key = "group_summary:" + target.id + ":" + version.tag;
+    // 摘要卡一版只发一次：它是「检测到更新」的卡，不跟着 force 重发。
+    // pushVersion 里调用时固定传 force:false；手动「发摘要卡」按钮传 force:true 才重发。
+    if (!force && store.getState(key, null) === "1") return { ok: true, skipped: "already-summarized" };
+
+    const detail = store.getVersion(version.tag);
+    const digest = detail?.digest ?? {};
+    const items = Array.isArray(version.items)
+      ? version.items
+      : Array.isArray(digest.items)
+        ? digest.items
+        : [];
+    const previousTag = previousTagOf(version, detail);
+    // 发布时间取自 GitHub Release（poll 时从 atom 记下的 release_at）；取不到才退回 digest 生成时间。
+    const releaseAt = store.getState("release_at:" + version.tag, null);
+    const self = await resolveSelf();
+    const nodes = buildSummaryNodes({
+      tag: version.tag,
+      version: typeof version.version === "string" ? version.version : null,
+      publishedAt: releaseAt ?? digest.generatedAt ?? null,
+      summary: version.summary?.zh ?? digest.summary?.zh ?? "",
+      items,
+      senderName: self.nickname,
+      senderUin: self.uin,
+    });
+    if (!nodes.length) return null;
+
+    const label = typeof version.version === "string" ? version.version : version.tag;
+    const itemCount = Array.isArray(items) ? items.length : 0;
+    // 两行时间：更新于是 digest 生成时间，发布于才是 GitHub Release 的时间。
+    const updatedText = formatPublished(digest.generatedAt);
+    const releasedText = formatPublished(releaseAt);
+    const news = [];
+    if (itemCount > 0) {
+      news.push(previousTag ? "自 " + previousTag + " 起 " + itemCount + " 项更新" : "共 " + itemCount + " 项更新");
+    }
+    if (updatedText) news.push("更新于 " + updatedText);
+    if (releasedText) news.push("发布于 " + releasedText);
+    const preview = { source: "HanaAgent " + label, news: news.slice(0, 3), summary: "查看更新详情" };
+
+    if (self.uin > 0) {
+      const sent = await sendGroupForward(sdk, target.id, nodes, preview);
+      if (sent.ok) {
+        store.setState(key, "1");
+        return { ok: true, kind: "forward", resId: sent.resId ?? null, nodes: nodes.length };
+      }
+      warn("摘要卡没发出去，退成普通消息：" + (sent.message ?? sent.code ?? "未知错误"));
+    }
+
+    let done = 0;
+    for (const node of nodes) {
+      const result = await sendGroupText(sdk, target.id, node.text);
+      if (!result.ok) {
+        return { ok: false, code: result.code ?? "SEND_FAILED", message: result.message ?? "摘要卡没发出去", sent: done, total: nodes.length };
+      }
+      done += 1;
+      if (done < nodes.length) await sleep(900);
+    }
+    if (done > 0) store.setState(key, "1");
+    return { ok: true, kind: "text", messages: done };
+  }
+
+  /**
+   * 文件卡：这一版的安装包。传完了再发，文件条目可点开下载，末尾附 SHA256SUMS。
+   *
+   * 清单以群文件列表为准：这一轮可能一份没传（早就传过），也可能部分失败。
+   * 跳过的那份从列表拿 file_id/md5，仍然进文件条目。
+   */
+  async function announceFiles({ version, group, files, meta }) {
+    const detail = store.getVersion(version.tag);
+    const digest = detail?.digest ?? {};
+    const assets = Array.isArray(detail?.assets) && detail.assets.length > 0 ? detail.assets : version.assets ?? [];
+    const byName = new Map(assets.map((asset) => [asset.name, asset]));
+    const wanted = (Array.isArray(files) ? files : []).filter((name) => typeof name === "string" && name);
+    const pool = wanted.length ? wanted : assets.map((asset) => asset.name).filter(Boolean);
+    const remote = await remoteNames(group, { fresh: true });
+    const present = remote ? pool.filter((name) => remote.has(name)) : wanted;
+    const uploaded = present.map((name) => {
+      const asset = byName.get(name) ?? {};
+      const info = (meta && typeof meta.get === "function" ? meta.get(name) : null) ?? {};
+      // 群文件列表兜底：这份是这一轮跳过（早就在群里）的，meta 里缺 file_id/md5，
+      // 就地从列表取，保证跳过的那份也能当文件段发出去，而不是退回纯文字。
+      const listed = remote ? remote.get(name) : null;
+      return {
+        name,
+        size: Number.isFinite(info.size)
+          ? info.size
+          : Number.isFinite(asset.size)
+            ? asset.size
+            : Number.isFinite(listed?.size)
+              ? listed.size
+              : null,
+        sha256: typeof asset.sha256 === "string" ? asset.sha256 : null,
+        file_id: typeof info.file_id === "string" ? info.file_id : typeof listed?.fileId === "string" ? listed.fileId : null,
+        md5: typeof info.md5 === "string" ? info.md5 : typeof listed?.md5 === "string" ? listed.md5 : null,
+      };
+    });
+
+    const releaseAt = store.getState("release_at:" + version.tag, null);
+    const self = await resolveSelf();
+    const nodes = buildFileNodes({
+      publishedAt: releaseAt ?? digest.generatedAt ?? null,
+      files: uploaded,
+      senderName: self.nickname,
+      senderUin: self.uin,
+    });
+    if (!nodes.length) return null;
+
+    const label = typeof version.version === "string" ? version.version : version.tag;
+    // 文件卡摘要：一行一个文件，按版本号切出类型名（单个文件也行），后面跟 (大小)。
+    const names = uploaded.map((file) => file.name);
+    const prefix = commonPrefix(names);
+    const previewNews = uploaded.map((file, index) => {
+      const type = typeNameOf(names[index], label);
+      let short = type;
+      if (!short) {
+        const rest = names[index].slice(prefix.length);
+        short = rest.length >= 4 && !rest.startsWith(".") ? rest : names[index];
+      }
+      const size = formatBytes(file.size);
+      return size ? short + " (" + size + ")" : short;
+    });
+    const preview = {
+      source: "HanaAgent " + label,
+      news: previewNews,
+      summary: "查看 " + uploaded.length + " 个文件",
+    };
+
+    if (self.uin > 0) {
+      const sent = await sendGroupForward(sdk, group.id, nodes, preview);
+      if (sent.ok) return { ok: true, kind: "forward", resId: sent.resId ?? null, nodes: nodes.length };
+      warn("文件卡没发出去，退成普通消息：" + (sent.message ?? sent.code ?? "未知错误"));
+    }
+
+    let done = 0;
+    for (const node of nodes) {
+      const result = await sendGroupText(sdk, group.id, node.text);
+      if (!result.ok) {
+        return { ok: false, code: result.code ?? "SEND_FAILED", message: result.message ?? "群消息没发出去", sent: done, total: nodes.length };
+      }
+      done += 1;
+      if (done < nodes.length) await sleep(900);
+    }
+    return { ok: true, kind: "text", messages: done };
+  }
+
+  /**
+   * 传一个版本里勾选的全部安装包，然后发一句话。
+   *
+   * 串行：协议端的上传通道是独占的，并发只会互相拖慢，而且这些文件本来就是
+   * 同一个版本的配套件，没有并行必要。
+   */
+  /** 这一版的这几份是不是都已经在群里了。问不到就返回 null（当作不知道）。 */
+  async function groupHasAll(group, names) {
+    const list = Array.isArray(names) ? names.filter(Boolean) : [];
+    if (!list.length) return null;
+    const remote = await remoteNames(group, { fresh: true });
+    if (!remote) return null;
+    return list.every((name) => remote.has(name));
+  }
+
+  async function pushVersion(version, { source = "auto", force = false, withSummary = true } = {}) {
+    const { group, enabled } = describeGroup();
+    if (!enabled) return { ok: false, code: "GROUP_DISABLED", tag: version?.tag ?? null };
+    if (!version || typeof version.tag !== "string" || !version.tag) {
+      return { ok: false, code: "TAG_REQUIRED", message: "缺少版本" };
+    }
+
+    // 摘要卡：一检测到就先发，不等文件下载、上传。一版只发一次（pushVersion 不重发摘要，
+    // 手动重发走 announceSummary 直接传 force），withSummary 为假时跳过。
+    let summary = null;
+    if (withSummary && group.announce !== false) {
+      try {
+        summary = await announceSummary(version, { group, force: false });
+      } catch (error) {
+        warn("摘要卡没发出去：" + (error && error.message ? error.message : String(error)));
+      }
+    }
+    const all = (Array.isArray(version.assets) ? version.assets : []).filter(
+      (asset) => asset && typeof asset.name === "string" && asset.name,
+    );
+
+    // 传哪些文件，看实际下载了什么；但只要下载清单里还有没落地的，就整批先不发。
+    // 群里发一半、过半小时再补一半，比晚一会儿发难看多了。
+    let assets;
+    if (typeof isDownloaded === "function") {
+      const settings = describeGroup().settings ?? {};
+      const autoSuffixes = Array.isArray(settings.autoDownloadSuffixes) ? settings.autoDownloadSuffixes : [];
+      // 有下载清单就以它为准，缺一份都先不发；没配清单就传手头已经有的。
+      const wanted = autoSuffixes.length ? pickAssetsBySuffix(all, autoSuffixes) : all;
+      const landed = [];
+      for (const asset of wanted) {
+        if (await isDownloaded({ tag: version.tag, name: asset.name })) landed.push(asset);
+      }
+      if (autoSuffixes.length && landed.length < wanted.length) {
+        return {
+          ok: true,
+          tag: version.tag,
+          skipped: "waiting-download",
+          missing: wanted.filter((asset) => !landed.includes(asset)).map((asset) => asset.name),
+          results: [],
+        };
+      }
+      if (!landed.length) return { ok: true, tag: version.tag, skipped: "nothing-downloaded", results: [] };
+      assets = landed;
+    } else {
+      assets = pickAssetsBySuffix(all, group.suffixes);
+      if (!assets.length) return { ok: true, tag: version.tag, skipped: "no-matching-asset", results: [] };
+    }
+
+    const results = [];
+    for (const asset of assets) {
+      // 上传始终去重：群里有就不动。force 只管“卡要不要重发”，不管传。
+      results.push(await pushAsset(version.tag, asset.name, { source }));
+    }
+
+    const uploaded = results.filter((item) => item.ok && !item.skipped);
+    const failed = results.filter((item) => !item.ok);
+
+    // 4. 通知群：要等整版都进了群才发卡。判据是群文件本身，不是“这一轮传了几份”：
+    //    前几轮传的也算数，这一轮只在补最后一份时也会发。传一半不发，免得群里
+    //    先看到一张不完整的清单，过半小时再看到另一张。
+    const names = assets.map((asset) => asset.name);
+    const complete = await groupHasAll(group, names);
+    const announcedKey = "group_announced:" + group.id + ":" + version.tag;
+    const alreadyAnnounced = store.getState(announcedKey, null) === "1";
+    let announced = null;
+    const ready = complete === true || (complete === null && uploaded.length > 0);
+    if (ready && group.announce !== false && (!alreadyAnnounced || force)) {
+      // force 只在这里生效：手动发一版时即便发过卡也再发一张，但文件一份不重传。
+      const meta = new Map();
+      for (const item of results) {
+        if (item && item.ok && item.name && item.fileId) {
+          meta.set(item.name, { file_id: item.fileId, md5: item.md5 ?? null, size: item.fileSize ?? null });
+        }
+      }
+      announced = await announceFiles({
+        version,
+        group,
+        files: complete === true ? names : uploaded.map((item) => item.name),
+        meta,
+      });
+      if (announced && announced.ok) store.setState(announcedKey, "1");
+      if (announced && announced.ok === false) warn("发版通知没发出去：" + (announced.message ?? ""));
+    } else if (complete === false) {
+      warn("这一版还没全部进群，先不发卡");
+    }
+
+    return {
+      ok: failed.length === 0,
+      tag: version.tag,
+      groupId: group.id,
+      uploaded: uploaded.map((item) => item.name),
+      failed: failed.map((item) => ({ name: item.name, message: item.message })),
+      summary,
+      announced,
+      results,
+    };
+  }
+
+  return { pushVersion, pushAsset, announceSummary, enabled: () => describeGroup().enabled };
+}

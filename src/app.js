@@ -35,6 +35,8 @@ import {
   setPoolLimit,
 } from "./lib/download-service.js";
 import { createJobs, downloadKey } from "./lib/jobs.js";
+import { createGroupPusher, sweepStaleUploads } from "./lib/group-push.js";
+import { listFolders, listGroups, probeService } from "./lib/group.js";
 import { ensureAssets, notificationFor, pollOnce, readAssetsKnown } from "./lib/poll.js";
 import {
   MIN_INTERVAL_SEC,
@@ -42,6 +44,7 @@ import {
   DEFAULT_INTERVAL_SEC,
   INTERVAL_PRESETS,
   STATE_SETTINGS,
+  groupUploadEnabled,
   readSettings,
   resolveDownloadDir,
   defaultDownloadDir,
@@ -49,6 +52,7 @@ import {
   writeSettings,
 } from "./lib/settings.js";
 import { openStore, STATE_LAST_CHECK_AT, STATE_LAST_ETAG } from "./lib/store.js";
+import { markSeenToLatest, refreshCardActivity, unreadSnapshot } from "./lib/unread.js";
 import {
   describeAsset,
   isVersionTag,
@@ -173,9 +177,9 @@ export default defineApp(async (sdk) => {
   /**
    * 三个"发了就不等"的宿主调用。
    *
-   * sdk.logger.* 与 sdk.appEvents.emit 跨进程都是 Promise：裸调用留下的 rejection
-   * 会变成未处理的拒绝。日志与事件都是观察者，不该让业务流程跟着断，所以在这里
-   * 各自吞掉自己的失败。
+   * sdk.logger.* 与 sdk.appEvents.emit 经过 SDK 的 domain 适配器后都是 Promise：
+   * 裸调用留下的 rejection 会变成未处理的拒绝。日志与事件都是观察者，不该让业务
+   * 流程跟着断，所以在这里各自吞掉自己的失败。
    */
   const logWarn = (message) => {
     sdk.logger.warn(message).catch(() => {});
@@ -183,8 +187,25 @@ export default defineApp(async (sdk) => {
   const logInfo = (message) => {
     sdk.logger.info(message).catch(() => {});
   };
+
+  /**
+   * 事件通道失败只报一次。
+   *
+   * appEvents 要 app/events.emit 授权（默认关闭）。没有授权时每次 emit 都拒绝，
+   * 页面就收不到任何“入库了一版”的推送，只能靠自己的低频轮询发现变化。这条事实
+   * 该在日志里出现一次，而不是每条事件刷一行，也不是彻底静默。
+   */
+  let eventChannelReported = false;
+
   const emitEvent = (type, payload) => {
-    sdk.appEvents.emit(type, payload).catch(() => {});
+    sdk.appEvents.emit(type, payload).catch((error) => {
+      if (eventChannelReported) return;
+      eventChannelReported = true;
+      logWarn(
+        "oh-releases 事件通道不可用（缺 app/events.emit 授权），页面改用低频轮询发现新版本：" +
+          messageOf(error),
+      );
+    });
   };
 
   const currentSettings = () => readSettings(store, dataDir);
@@ -506,6 +527,122 @@ export default defineApp(async (sdk) => {
   }
 
   /**
+   * 把一份安装包弄到本地，给发群用。
+   *
+   * 不另开一条下载链：能复用账簿里已完成的记录就直接用，否则走同一套下载队列
+   * （镜像、断点续传、sha256 校验都在那里面）。已经在下方时就等它，不排斥。
+   *
+   * 不在 App 主进程里摸文件：它可以被配置到 dataDir 以外的盘符，而主进程的
+   * 文件权限只到 dataDir。能不能读写由跑在 local-machine 里的下载器与协议端说
+   * 了算，这里只传路径。
+   */
+  async function ensureLocalFile({ tag, name }) {
+    const key = downloadKey(tag, name);
+    const findCompleted = () =>
+      jobs.listDownloads().find((row) => row.key === key && row.state === "completed" && row.path) ?? null;
+
+    const cached = findCompleted();
+    if (cached) return { ok: true, path: cached.path, verified: cached.verified === true };
+
+    const started = await startDownloadJob({ tag, name, source: "group" });
+    if (!started.ok) return { ok: false, message: started.message ?? "下载没能开始" };
+    if (started.done) {
+      const result = await started.done;
+      if (!result || !result.ok) return { ok: false, message: result?.error ?? "下载失败" };
+      return { ok: true, path: result.path, verified: result.verified === true };
+    }
+
+    // 已经有一份在下：等它走到终态。下载本身有重试链，这里只负责等。
+    const deadline = Date.now() + 30 * 60 * 1000;
+    for (;;) {
+      if (Date.now() > deadline) return { ok: false, message: "等本地下载超时" };
+      const row = jobs.listDownloads().find((item) => item.key === key) ?? null;
+      if (row && row.state === "completed" && row.path) {
+        return { ok: true, path: row.path, verified: row.verified === true };
+      }
+      if (row && row.state === "failed") return { ok: false, message: row.error?.message ?? "下载失败" };
+      if (!row) return { ok: false, message: "这份文件没有在下载，也没有落盘记录" };
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+
+  /** 发版到群的编排器。依赖全部从上面注入，离线测试时能换成假的。 */
+  const groupPush = createGroupPusher({
+    sdk,
+    store,
+    getSettings: currentSettings,
+    ensureLocalFile,
+    // 传哪些文件看实际下载了什么：下载完成的才算，不能靠后缀猜。
+    isDownloaded: ({ tag, name }) =>
+      jobs.listDownloads().some(
+        (row) => row.key === downloadKey(tag, name) && row.state === "completed" && Boolean(row.path),
+      ),
+    onEvent: (type, payload) => emitEvent(type, payload),
+    log: logWarn,
+  });
+
+  /** 群列表缓存：它一天也不变一次，而设置页每打开一次就问一遍。 */
+  let groupListCache = { at: 0, value: null };
+
+  /**
+   * 群文件夹缓存，按群号分开。
+   *
+   * 设置页换群的时候要立刻换出那个群的文件夹，不能让人再点一次刷新；文件夹名又
+   * 几乎不变，所以存着就行。刷新（refresh=1）会绕过它。
+   */
+  const folderCaches = new Map();
+
+  async function foldersOf(groupId, { force = false } = {}) {
+    const cached = folderCaches.get(groupId);
+    if (!force && cached && Date.now() - cached.at < 60000) {
+      return { folders: cached.folders, foldersError: null };
+    }
+    const listed = await listFolders(sdk, groupId);
+    if (!listed.ok) {
+      return {
+        folders: null,
+        foldersError: { code: listed.code ?? "FOLDER_LIST_FAILED", message: listed.message ?? "拿不到群文件夹" },
+      };
+    }
+    folderCaches.set(groupId, { at: Date.now(), folders: listed.folders });
+    return { folders: listed.folders, foldersError: null };
+  }
+
+  /** 读服务状态与群列表。force 为真时绕过缓存。 */
+  async function groupSnapshot({ force = false, groupId = null } = {}) {
+    const service = await probeService(sdk);
+    const settings = currentSettings().group;
+    let groups = null;
+    let groupsError = null;
+    if (service.reachable && service.online) {
+      if (!force && groupListCache.value && Date.now() - groupListCache.at < 60000) {
+        groups = groupListCache.value;
+      } else {
+        const listed = await listGroups(sdk);
+        if (listed.ok) {
+          groups = listed.groups;
+          groupListCache = { at: Date.now(), value: groups };
+        } else {
+          groupsError = { code: listed.code ?? "GROUP_LIST_FAILED", message: listed.message ?? "拿不到群列表" };
+        }
+      }
+    }
+
+    // 群文件里的文件夹：设置页拿它当选项，不然名字只能靠手敲，敲错一个字符就传错地方。
+    // groupId 给了就看那个群（设置页换群时立刻要新的那份），否则看已保存的那个。
+    const wanted = typeof groupId === "string" && /^\d{5,12}$/.test(groupId) ? groupId : settings.id;
+    let folders = null;
+    let foldersError = null;
+    if (service.reachable && service.online && /^\d{5,12}$/.test(wanted)) {
+      const listed = await foldersOf(wanted, { force });
+      folders = listed.folders;
+      foldersError = listed.foldersError;
+    }
+
+    return { service, groups, groupsError, folders, foldersError, settings };
+  }
+
+  /**
    * 自动下载：新版本入库后，把用户勾过的附件逐份排队下载。
    *
    * 排队而不是丢弃——一次检查可能带来多个新版本、一个版本也可能勾了好几份，
@@ -536,6 +673,7 @@ export default defineApp(async (sdk) => {
    * 跟谁抢位置，放后台单跑更合理。
    */
   async function downloadWithRetry({ tag, name }) {
+    markPending(tag, name, { attempts: 0, nextAt: 0 });
     const started = await startDownloadJob({ tag, name, source: "auto" });
     let first;
     if (!started.ok || !started.done) {
@@ -548,7 +686,13 @@ export default defineApp(async (sdk) => {
         : { ok: false, code: result?.code ?? null, error: messageOf(result?.error) };
     }
 
-    if (first.ok || !isRetryableFailure(first)) {
+    if (first.ok) {
+      clearPending(tag, name);
+      nudgeGroupPush(tag);
+      return { ...first, attempts: 1 };
+    }
+    if (!isRetryableFailure(first)) {
+      clearPending(tag, name);
       return { ...first, attempts: 1 };
     }
 
@@ -561,10 +705,12 @@ export default defineApp(async (sdk) => {
     const work = (async () => {
       const next = attempt + 1;
       if (next > AUTO_DOWNLOAD_ATTEMPTS) {
+        clearPending(tag, name);
         await notifyAutoDownloadFailed([{ tag, name, error: last.error }]);
         return;
       }
       const delay = autoRetryDelay(attempt);
+      markPending(tag, name, { attempts: attempt, nextAt: Date.now() + delay });
       logWarn(
         "自动下载 " +
           tag +
@@ -591,7 +737,15 @@ export default defineApp(async (sdk) => {
           : { ok: false, code: result?.code ?? null, error: messageOf(result?.error) };
       }
 
-      if (outcome.ok || !isRetryableFailure(outcome)) return;
+      if (outcome.ok) {
+        clearPending(tag, name);
+        nudgeGroupPush(tag);
+        return;
+      }
+      if (!isRetryableFailure(outcome)) {
+        clearPending(tag, name);
+        return;
+      }
       await scheduleRetry({ tag, name, attempt: next, last: outcome });
     })().catch((error) => logWarn("自动下载重试链断了：" + messageOf(error)));
 
@@ -599,9 +753,162 @@ export default defineApp(async (sdk) => {
     work.finally(() => retryQueue.delete(work));
   }
 
+  /**
+   * 自动下载的待办台账（存库，不存内存）。
+   *
+   * 重试链本身活在进程里：App 一重载就断，那份文件就永远停在原处。所以哪几份还
+   * 没落地、试过几次、下次什么时候再试，得写在库里；重启后接着用同一套退避。
+   */
+  const PENDING_KEY = "auto_download_pending";
+
+  function readPending() {
+    const raw = store.getState(PENDING_KEY, null);
+    if (typeof raw !== "string" || !raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function writePending(next) {
+    const keys = Object.keys(next);
+    store.setState(PENDING_KEY, keys.length ? JSON.stringify(next) : null);
+  }
+
+  function markPending(tag, name, patch = {}) {
+    const book = readPending();
+    const key = tag + "/" + name;
+    book[key] = { tag, name, attempts: 0, nextAt: 0, ...(book[key] ?? {}), ...patch };
+    writePending(book);
+  }
+
+  function clearPending(tag, name) {
+    const book = readPending();
+    const key = tag + "/" + name;
+    if (!book[key]) return;
+    delete book[key];
+    writePending(book);
+  }
+
+  /**
+   * 一份文件落地后，把发群这件事再提一次。
+   *
+   * 发群要等整批下完，所以下完的那一刻才是发的时候。背景重试链落地时根本没人在
+   * 轮询边上等，这里得自己把机会抓回来；小延一拍，给同批其他文件一个跟上的缝隙。
+   */
+  let landedPushTimer = null;
+  function nudgeGroupPush(tag) {
+    if (!groupUploadEnabled(currentSettings())) return;
+    if (landedPushTimer) clearTimeout(landedPushTimer);
+    landedPushTimer = setTimeout(() => {
+      landedPushTimer = null;
+      const version = store.getVersion(tag);
+      if (!version) return;
+      void groupPush
+        .pushVersion(
+          {
+            tag,
+            version: version.digest?.version ?? null,
+            summary: version.digest?.summary ?? null,
+            assets: version.assets,
+          },
+          { source: "auto" },
+        )
+        .catch((error) => logWarn("oh-releases 下完后补发群失败：" + messageOf(error)));
+    }, 8000);
+  }
+
+  /** 这份到底落地了没有：先看内存账簿，再看下载服务自己的快照。 */
+  async function isLanded(tag, name, serviceRows) {
+    const key = downloadKey(tag, name);
+    if (jobs.listDownloads().some((row) => row.key === key && row.state === "completed" && row.path)) return true;
+    const row = serviceRows ? serviceRows.get(key) : null;
+    return Boolean(row && row.state === "completed" && row.path);
+  }
+
+  /**
+   * 把被中断的自动下载接上。
+   *
+   * 进程重启、宿主重载、下载服务掉线，都能让一份文件的下载“停在半路”：内存
+   * 里的重试链没了，谁也不会再去碰它。这里按同一套退避接着试：下一文到点才
+   * 动手，次数用完就销账并通知，不无限循环。
+   */
+  let resuming = false;
+  async function resumeInterruptedDownloads() {
+    if (resuming) return;
+    const book = readPending();
+    const entries = Object.values(book);
+    if (!entries.length) return;
+    resuming = true;
+    try {
+      let serviceRows = null;
+      try {
+        const snapshot = await serviceStatus(sdk, dataDir, { poolLimit: Number(currentSettings().poolLimit) });
+        serviceRows = new Map((snapshot.downloads ?? []).map((row) => [row.key, row]));
+      } catch {
+        serviceRows = null;
+      }
+
+      for (const entry of entries) {
+        const tag = typeof entry.tag === "string" ? entry.tag : "";
+        const name = typeof entry.name === "string" ? entry.name : "";
+        if (!tag || !name) {
+          clearPending(tag, name);
+          continue;
+        }
+        const key = downloadKey(tag, name);
+        if (await isLanded(tag, name, serviceRows)) {
+          clearPending(tag, name);
+          continue;
+        }
+        // 正在跑就别插手。
+        if (jobs.isDownloadRunning(key) || serviceRows?.get(key)?.state === "running") continue;
+
+        const attempts = Number(entry.attempts) || 0;
+        const nextAt = Number(entry.nextAt) || 0;
+        if (Date.now() < nextAt) continue;
+        if (attempts >= AUTO_DOWNLOAD_ATTEMPTS) {
+          clearPending(tag, name);
+          await notifyAutoDownloadFailed([{ tag, name, error: "多次中断后放弃" }]);
+          continue;
+        }
+
+        // 刚发现被中断的那一份先等一下再动：开机、重载那几秒网往往还没就舏。
+        if (attempts === 0) {
+          const wait = autoRetryDelay(1);
+          markPending(tag, name, { attempts: 0, nextAt: Date.now() + wait });
+          setTimeout(() => {
+            void resumeInterruptedDownloads().catch(() => {});
+          }, wait + 50);
+          continue;
+        }
+
+        const delay = autoRetryDelay(attempts);
+        markPending(tag, name, { attempts: attempts + 1, nextAt: Date.now() + delay });
+        logWarn("自动下载 " + tag + "/" + name + " 第 " + (attempts + 1) + " 次尝试（上一次被中断）");
+        void (async () => {
+          const started = await startDownloadJob({ tag, name, source: "auto" });
+          if (!started.ok) return;
+          const result = started.done ? await started.done : null;
+          if (result && result.ok) {
+            clearPending(tag, name);
+            nudgeGroupPush(tag);
+          }
+        })().catch((error) => logWarn("自动下载重试没起来：" + messageOf(error)));
+      }
+    } finally {
+      resuming = false;
+    }
+  }
+
   function autoDownload(version) {
     const selected = pickSelectedAssets(version.assets, currentSettings().autoDownloadSuffixes);
     if (!selected.length) return Promise.resolve({ skipped: "no-selected-asset" });
+
+    // 先把整批记进待办：中途 App 重载，还没排到的那几份也不会丢。
+    for (const asset of selected) markPending(version.tag, asset.name, { attempts: 0, nextAt: 0 });
 
     let chain = Promise.resolve([]);
     const results = [];
@@ -654,17 +961,57 @@ export default defineApp(async (sdk) => {
   // ------------------------------------------------------------ 轮询
 
   /**
+   * 补传上次没成的。
+   *
+   * 自动流程只在新版本出现时跑一次；掉线、重启、限流都会留下 failed 的行。每次
+   * 检查时对最新一版补一次，attempts 超过 2 次就停手——剩下的交给页面上的手动重试，
+   * 不把一个真发不出去的文件反复往群里撞。
+   */
+  async function retryFailedGroupUploads() {
+    const newest = store.listVersions({ limit: 1, offset: 0 }).items[0];
+    if (!newest) return null;
+    sweepStaleUploads(store);
+    const pending = store
+      .listGroupUploadsForTag(newest.tag)
+      .filter((row) => row.state === "failed" && row.attempts <= 2);
+    if (!pending.length) return null;
+    const version = store.getVersion(newest.tag);
+    if (!version) return null;
+    logWarn("oh-releases 补传发群：" + pending.map((row) => row.name).join("、"));
+    try {
+      return await groupPush.pushVersion(
+        {
+          tag: newest.tag,
+          version: typeof version.digest?.version === "string" ? version.digest.version : null,
+          summary: version.digest?.summary ?? null,
+          assets: version.assets,
+        },
+        { source: "retry" },
+      );
+    } catch (error) {
+      logWarn("oh-releases 补传失败：" + messageOf(error));
+      return null;
+    }
+  }
+
+  /**
    * 跑一次检查。有新版本就入库、发通知，必要时自动下载。
    *
    * 通知失败（没授权、桌面不可用）不影响入库：能看到的更新内容比一条通知重要。
    */
   async function runPollCheck({ source }) {
+    // 上一轮被中断的自动下载（重载、重启、服务掉线）在这里接着跑，按退避来。
+    void resumeInterruptedDownloads().catch((error) => logWarn("接上中断的自动下载失败：" + messageOf(error)));
     const result = await pollOnce({ store, client, now: nowMs() });
     if (!result.ok) {
       logWarn("oh-releases 检查失败：" + messageOf(result.error));
       return result;
     }
-    if (result.notModified) return result;
+    if (result.notModified) {
+      // 没有新版本也可能有上一轮没传成的东西。
+      if (groupUploadEnabled(currentSettings())) await retryFailedGroupUploads();
+      return result;
+    }
 
     for (const version of result.newVersions) {
       const note = notificationFor(version);
@@ -678,10 +1025,40 @@ export default defineApp(async (sdk) => {
         version: version.version,
         source,
       });
+      // 发群拆两步：摘要卡一检测到就先发（pushVersion 一进来就发它），文件卡要等
+      // 下载、上传完。所以先调一次 pushVersion——这一下多半是 waiting-download，
+      // 只把摘要卡发出去；自动下载完之后 nudgeGroupPush 会再调一次，那时才传文件、
+      // 发文件卡。失败不响这一轮检查：版本已经入库了，群那边下一轮或手动重试都行。
+      if (groupUploadEnabled(currentSettings())) {
+        try {
+          const pushed = await groupPush.pushVersion(version, { source: "auto" });
+          if (pushed && pushed.skipped === "waiting-download") {
+            logInfo("oh-releases 发群再等等：还有 " + (pushed.missing ?? []).length + " 份没下完");
+          }
+          if (pushed && pushed.ok === false && pushed.code !== "GROUP_DISABLED") {
+            logWarn("oh-releases 发到群没完成：" + JSON.stringify(pushed.failed ?? pushed.code));
+          }
+        } catch (error) {
+          logWarn("oh-releases 发到群失败：" + messageOf(error));
+        }
+      }
       if (currentSettings().autoDownloadSuffixes.length > 0) {
         await autoDownload(version);
       }
     }
+
+    // 入库了新版本就把卡片页按钮上的未读点点亮。页面没打开也照样点：提醒的意义
+    // 就在于用户此刻不在这张卡上。写不进去只是灯没亮，不影响这一轮检查的结果。
+    if (result.newVersions.length > 0) {
+      try {
+        await refreshCardActivity(sdk, store);
+      } catch (error) {
+        logWarn("oh-releases 未读状态点没写上：" + messageOf(error));
+      }
+    }
+
+    // 最后再补一遍之前没传成的（含新版本里失败的那几份）。
+    if (groupUploadEnabled(currentSettings())) await retryFailedGroupUploads();
     return result;
   }
 
@@ -988,6 +1365,58 @@ export default defineApp(async (sdk) => {
     },
   });
 
+  await registerTool({
+    name: "upload_release_to_group",
+    description:
+      "把某个版本的安装包传到已配置的 QQ 群（经 HanaOneBot 服务）。上传在后台跑，立即返回；进度可用 oh-releases 卡片看。",
+    parameters: {
+      type: "object",
+      properties: {
+        tag: { type: "string", description: "版本 tag，例如 v1.5.118-beta。" },
+        name: {
+          type: "string",
+          description: "只传这一份附件的文件名；不传则传这个版本里勾选的全部安装包。",
+        },
+      },
+      required: ["tag"],
+      additionalProperties: false,
+    },
+    async execute(args) {
+      const input = args && typeof args === "object" ? args : {};
+      const tag = typeof input.tag === "string" ? input.tag.trim() : "";
+      const name = typeof input.name === "string" ? input.name.trim() : "";
+      const settings = currentSettings();
+      if (!groupUploadEnabled(settings)) {
+        return { ok: false, error: { code: "GROUP_DISABLED", message: "还没有选群，或者一份安装包都没勾" } };
+      }
+      const version = tag ? store.getVersion(tag) : null;
+      if (!version) {
+        return { ok: false, error: { code: "VERSION_NOT_FOUND", message: "库里没有版本 " + (tag || "(空)") } };
+      }
+      if (name) {
+        if (!version.assets.some((asset) => asset.name === name)) {
+          return { ok: false, error: { code: "ASSET_NOT_FOUND", message: "这一版没有附件 " + name } };
+        }
+        void groupPush
+          .pushAsset(tag, name, { source: "tool" })
+          .catch((error) => logWarn("oh-releases 工具发文件失败：" + messageOf(error)));
+        return { ok: true, started: true, tag, name, groupId: settings.group.id };
+      }
+      void groupPush
+        .pushVersion(
+          {
+            tag,
+            version: version.digest?.version ?? null,
+            summary: version.digest?.summary ?? null,
+            assets: version.assets,
+          },
+          { source: "tool" },
+        )
+        .catch((error) => logWarn("oh-releases 工具发版本失败：" + messageOf(error)));
+      return { ok: true, started: true, tag, groupId: settings.group.id };
+    },
+  });
+
   // ------------------------------------------------------------ 后端路由
 
   const routeApp = (app) => {
@@ -1002,7 +1431,10 @@ export default defineApp(async (sdk) => {
           total: page.total,
           limit: page.limit,
           offset: page.offset,
-          items: page.items,
+          items: page.items.map((item) => ({
+            ...item,
+            releaseAt: store.getState("release_at:" + item.tag, null),
+          })),
         });
       }),
     );
@@ -1037,6 +1469,9 @@ export default defineApp(async (sdk) => {
             .finally(() => refreshingRef.delete(tag));
         }
 
+        // 上个进程断掉的上传先标成失败，页面才会给出重试入口，不再一直转圈。
+        sweepStaleUploads(store);
+
         return c.json({
           ok: true,
           tag: version.tag,
@@ -1048,6 +1483,8 @@ export default defineApp(async (sdk) => {
           fetchedAt: version.fetchedAt,
           version: typeof digest.version === "string" ? digest.version : null,
           generatedAt: typeof digest.generatedAt === "string" ? digest.generatedAt : null,
+          // GitHub Release 的时间（atom updated）：与 digest 生成时间不同，才是真正的发布时间。
+          releaseAt: store.getState("release_at:" + tag, null),
           noUserFacingChanges:
             typeof digest.noUserFacingChanges === "boolean" ? digest.noUserFacingChanges : null,
           summary: digest.summary ?? null,
@@ -1056,6 +1493,8 @@ export default defineApp(async (sdk) => {
           items: Array.isArray(digest.items) ? digest.items : [],
           assets,
           assetsLoaded,
+          // 这个版本各份文件发群发到哪一步了。页面据此在附件行上显状态。
+          groupUploads: store.listGroupUploadsForTag(tag),
           ...(assetsError ? { assetsError } : {}),
         });
       }),
@@ -1134,6 +1573,8 @@ export default defineApp(async (sdk) => {
           backfillStateText: store.getBackfillState() === 1 ? "已完成" : "未完成",
           last_check_at: Number.isFinite(lastCheckAt) ? lastCheckAt : null,
           last_etag: store.getState(STATE_LAST_ETAG, null),
+          // 未读：库里比已读锚点新的条目数。页面据此决定「版本」标签上要不要带点。
+          unread: unreadSnapshot(store),
           counts: {
             versions: store.countVersions(),
             absent: store.listAbsent().length,
@@ -1150,10 +1591,66 @@ export default defineApp(async (sdk) => {
             downloadDir: settings.downloadDir,
             mirror: settings.mirror,
             mirrorProbe: settings.mirrorProbe,
+            group: settings.group,
+            groupEnabled: groupUploadEnabled(settings),
           },
           downloadPath: downloadsDir(),
           platform: process.platform,
         });
+      }),
+    );
+
+    /**
+     * 把「最新一版已读」写下来。
+     *
+     * 页面只在真的停在最新一版上时调它，所以这里不接受参数：客户端自己指定
+     * 一个 tag 会让「已读」变成可以往回写的动作，翻一页旧版就能把一堆未读清掉。
+     */
+    app.post(
+      "/seen",
+      route(async (c) => {
+        const seen = markSeenToLatest(store);
+        if (!seen.ok) return c.json({ ok: true, unread: unreadSnapshot(store), activity: null });
+        let activity = null;
+        try {
+          const refreshed = await refreshCardActivity(sdk, store);
+          activity = refreshed.activity;
+        } catch (error) {
+          logWarn("oh-releases 未读状态点没写上：" + messageOf(error));
+        }
+        return c.json({ ok: true, changed: seen.changed, seenTag: seen.seenTag, unread: unreadSnapshot(store), activity });
+      }),
+    );
+
+    /**
+     * 按库里的快照重画一次状态点。
+     *
+     * 页面在启动、以及看到未读数变化时调。页面重载会把宿主那边的 chrome 描述
+     * 带回 manifest 默认，点也跟着没，而库里还存着未读——这一跳就是为了把它们
+     * 重新对上。已经对齐时只读一次就返回，不写。
+     */
+    app.post(
+      "/activity",
+      route(async (c) => {
+        try {
+          const refreshed = await refreshCardActivity(sdk, store);
+          // views / written 是排查用的读数：点没亮起来时先看有没有活卡视图，
+          // 再看写没写出去。页面不拿它做分支。
+          return c.json({
+            ok: true,
+            activity: refreshed.activity,
+            views: refreshed.views ?? 0,
+            written: refreshed.written ?? 0,
+            unread: unreadSnapshot(store),
+          });
+        } catch (error) {
+          return c.json({
+            ok: false,
+            activity: null,
+            unread: unreadSnapshot(store),
+            error: { code: "CHROME_WRITE_FAILED", message: messageOf(error) },
+          });
+        }
       }),
     );
 
@@ -1178,6 +1675,8 @@ export default defineApp(async (sdk) => {
           defaultDownloadDir: defaultDownloadDir(dataDir),
           // 自动下载的可选项：拿库里最新一版的附件清单当模板。
           assetChoices: await assetChoicesForLatest(),
+          // 发群这一块要的服务状态与群列表。设置页打开就要，否则用户选不了群。
+          groupService: await groupSnapshot(),
           schedule,
           // 设置视图据此提示"定时轮询还没建起来"：间隔存好了但计划不存在时，
           // 光看 settings 是看不出来的。被挂起的计划也算没在跑：enabled 为真
@@ -1330,6 +1829,122 @@ export default defineApp(async (sdk) => {
       }),
     );
 
+    /**
+     * 发群这一块的状态：HanaOneBot 在不在、QQ 登录没登录、群列表、当前设置。
+     *
+     * 设置页和版本详情都读它。没装 HanaOneBot 时 reachable 为假，页面据此说
+     * “先去装一个”，而不是把一次失败的服务调用当网络错。
+     */
+    app.get(
+      "/group",
+      route(async (c) => {
+        const force = c.req.query("refresh") === "1";
+        const asked = c.req.query("group");
+        const snapshot = await groupSnapshot({
+          force,
+          groupId: typeof asked === "string" && asked ? asked : null,
+        });
+        sweepStaleUploads(store);
+        return c.json({
+          ok: true,
+          enabled: groupUploadEnabled(currentSettings()),
+          ...snapshot,
+          uploads: store.listGroupUploads(20),
+        });
+      }),
+    );
+
+    /**
+     * 手动传一份（或一个版本的全部勾选项）。
+     *
+     * 上传本身要几分钟，不能在路由里等：起后台任务，立刻回。状态进库，页面
+     * 靠 GET /group 与事件通道看进度。
+     */
+    app.post(
+      "/group/upload",
+      route(async (c) => {
+        const body = (await readJson(c)) ?? {};
+        const tag = typeof body.tag === "string" ? body.tag.trim() : "";
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        const force = body.force === true;
+        const settings = currentSettings();
+        if (!groupUploadEnabled(settings)) {
+          return fail(c, 409, "GROUP_DISABLED", "还没有选群，或者一份安装包都没勾", "group");
+        }
+        if (!tag) return fail(c, 400, "TAG_REQUIRED", "缺少 tag", "tag");
+
+        const version = store.getVersion(tag);
+        if (!version) return fail(c, 404, "VERSION_NOT_FOUND", "库里没有版本 " + tag);
+
+        // 手动发可以只发一张卡：摘要卡（不传文件）或文件卡（传完再发）。
+        const part = typeof body.part === "string" ? body.part.trim() : "";
+        if (part === "summary") {
+          void groupPush
+            .announceSummary(
+              { tag, version: version.digest?.version ?? null, summary: version.digest?.summary ?? null },
+              { force: true },
+            )
+            .catch((error) => logWarn("oh-releases 手动发摘要卡失败：" + messageOf(error)));
+          return c.json({ ok: true, started: true, tag, part: "summary", groupId: settings.group.id });
+        }
+        if (part === "files") {
+          void (async () => {
+            try {
+              if (currentSettings().autoDownloadSuffixes.length > 0) await autoDownload(version);
+            } catch (error) {
+              logWarn("oh-releases 手动发文件卡前补下载失败：" + messageOf(error));
+            }
+            await groupPush.pushVersion(
+              { tag, version: version.digest?.version ?? null, summary: version.digest?.summary ?? null, assets: version.assets },
+              { source: "manual", force: true, withSummary: false },
+            );
+          })().catch((error) => logWarn("oh-releases 手动发文件卡失败：" + messageOf(error)));
+          return c.json({ ok: true, started: true, tag, part: "files", groupId: settings.group.id });
+        }
+
+        // 不带 name：补一次整版。先把手动勾过的文件补齐，再把已落地的传上去。
+        if (!name) {
+          void (async () => {
+            try {
+              if (currentSettings().autoDownloadSuffixes.length > 0) await autoDownload(version);
+            } catch (error) {
+              logWarn("oh-releases 手动发版前补下载失败：" + messageOf(error));
+            }
+            await groupPush.pushVersion(
+              {
+                tag,
+                version: version.digest?.version ?? null,
+                summary: version.digest?.summary ?? null,
+                assets: version.assets,
+              },
+              // force 在这一路的意思是“卡也重发一张”：文件仍然去重，不重传。
+              { source: "manual", force: true },
+            );
+          })().catch((error) => logWarn("oh-releases 手动发版本失败：" + messageOf(error)));
+          return c.json({ ok: true, started: true, tag, groupId: settings.group.id });
+        }
+
+        if (!version.assets.some((asset) => asset.name === name)) {
+          return fail(c, 404, "ASSET_NOT_FOUND", "这一版没有附件 " + name, "name");
+        }
+        void groupPush
+          .pushAsset(tag, name, { source: "manual", force })
+          .catch((error) => logWarn("oh-releases 手动传文件失败：" + messageOf(error)));
+        return c.json({ ok: true, started: true, tag, name, groupId: settings.group.id });
+      }),
+    );
+
+    /** 发群记录。按 tag 过滤，不带 tag 就给最近这些。 */
+    app.get(
+      "/group/uploads",
+      route(async (c) => {
+        const tag = String(c.req.query("tag") ?? "").trim();
+        sweepStaleUploads(store);
+        const items = tag ? store.listGroupUploadsForTag(tag) : store.listGroupUploads(50);
+        return c.json({ ok: true, tag: tag || null, items });
+      }),
+    );
+
     app.post(
       "/check",
       route(async (c) => {
@@ -1391,6 +2006,17 @@ export default defineApp(async (sdk) => {
   if (!store.getState(STATE_SETTINGS, null)) {
     writeSettings(store, settings);
   }
+
+  // 卡片页按钮上的未读点是宿主的运行态，App 重载后回到默认；库里还留着未读。
+  // 这里重画一次，视图还没起来时它什么也不做，页面启动时会再要一次。
+  void refreshCardActivity(sdk, store).catch((error) => {
+    logWarn("oh-releases 未读状态点没写上：" + messageOf(error));
+  });
+
+  // 上一次运行时没下完的自动下载，开机后接着试（按存下来的退避）。
+  void resumeInterruptedDownloads().catch((error) => {
+    logWarn("接上中断的自动下载失败：" + messageOf(error));
+  });
 });
 
 /** 探测当前生效的下载源：发一个字节的 Range 请求，看是否 206 + content-range。 */

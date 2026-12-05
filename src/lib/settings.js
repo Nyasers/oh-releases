@@ -57,7 +57,39 @@ export function defaultSettings(dataDir) {
     mirrorProbe: null,
     // 总连接数：所有下载任务加起来的并发连接上限。
     poolLimit: 8,
+    // 发版到 QQ 群：要传到哪个群、哪个文件夹、传哪几种后缀，以及传完要不要
+    // 发一条更新内容（合并转发）。id 为空表示没开这项功能，与 suffixes 是否为空
+    // 一起决定“要不要传”。folder 为空就传群文件根目录。
+    group: { id: "", name: "", folder: "", suffixes: [], announce: true },
   };
+}
+
+/**
+ * 归一化一份后缀列表。
+ *
+ * 容忍带点、带大写、前后有空白：用户从文件名里拷一段进来不该报错。
+ * 两个地方用同一套规则（自动下载、发到群），所以抽出来，不各写一份。
+ */
+function normalizeSuffixList(input, field, maxItems) {
+  if (!Array.isArray(input)) {
+    return reject(field, "后缀列表必须是数组");
+  }
+  const suffixes = [];
+  for (const item of input) {
+    if (typeof item !== "string") {
+      return reject(field, "后缀列表必须是字符串数组");
+    }
+    const suffix = item.trim().replace(/^\.+/, "").toLowerCase();
+    if (!suffix) continue;
+    if (!/^[a-z0-9]+$/.test(suffix)) {
+      return reject(field, "后缀只能包含字母与数字，收到 " + JSON.stringify(item));
+    }
+    if (!suffixes.includes(suffix)) suffixes.push(suffix);
+  }
+  if (suffixes.length > maxItems) {
+    return reject(field, "最多同时勾选 " + maxItems + " 种后缀");
+  }
+  return { ok: true, value: suffixes };
 }
 
 /** 一个结构化的拒绝：路由层据此返回 400，而不是把异常抛给宿主。 */
@@ -126,26 +158,9 @@ export function validateSettings(dataDir, input, base = defaultSettings(dataDir)
   }
 
   if (input.autoDownloadSuffixes !== undefined) {
-    if (!Array.isArray(input.autoDownloadSuffixes)) {
-      return reject("autoDownloadSuffixes", "自动下载的列表必须是后缀数组");
-    }
-    const suffixes = [];
-    for (const item of input.autoDownloadSuffixes) {
-      if (typeof item !== "string") {
-        return reject("autoDownloadSuffixes", "自动下载的列表必须是后缀数组");
-      }
-      // 容忍带点、带大写、前后有空白：用户从文件名里拷一段进来不该报错。
-      const suffix = item.trim().replace(/^\.+/, "").toLowerCase();
-      if (!suffix) continue;
-      if (!/^[a-z0-9]+$/.test(suffix)) {
-        return reject("autoDownloadSuffixes", "后缀只能包含字母与数字，收到 " + JSON.stringify(item));
-      }
-      if (!suffixes.includes(suffix)) suffixes.push(suffix);
-    }
-    if (suffixes.length > 32) {
-      return reject("autoDownloadSuffixes", "自动下载最多同时勾选 32 种后缀");
-    }
-    out.autoDownloadSuffixes = suffixes;
+    const parsed = normalizeSuffixList(input.autoDownloadSuffixes, "autoDownloadSuffixes", 32);
+    if (!parsed.ok) return parsed;
+    out.autoDownloadSuffixes = parsed.value;
   }
 
   if (input.autoDownload !== undefined) {
@@ -187,6 +202,48 @@ export function validateSettings(dataDir, input, base = defaultSettings(dataDir)
           checkedAt: Number.isFinite(probe.checkedAt) ? probe.checkedAt : null,
         }
       : null;
+  }
+
+  if (input.group !== undefined) {
+    if (!isPlainObject(input.group)) return reject("group", "群设置必须是一个对象");
+    const next = { ...(isPlainObject(out.group) ? out.group : {}) };
+    if (input.group.id !== undefined) {
+      const raw = String(input.group.id ?? "").replace(/\s+/g, "");
+      if (raw && !/^\d{5,12}$/.test(raw)) {
+        return reject("group.id", "群号必须是 5 到 12 位数字，收到 " + JSON.stringify(input.group.id));
+      }
+      next.id = raw;
+    }
+    if (input.group.name !== undefined) {
+      next.name = typeof input.group.name === "string" ? input.group.name.trim().slice(0, 80) : "";
+    }
+    if (input.group.folder !== undefined) {
+      if (typeof input.group.folder !== "string") {
+        return reject("group.folder", "群文件夹名必须是字符串");
+      }
+      const folder = input.group.folder.trim();
+      if (folder.length > 40) return reject("group.folder", "群文件夹名最多 40 个字");
+      if (/[\\/]/.test(folder)) return reject("group.folder", "群文件夹名不能含斜杠，它只比名字，不认路径");
+      next.folder = folder;
+    }
+    if (input.group.suffixes !== undefined) {
+      const parsed = normalizeSuffixList(input.group.suffixes, "group.suffixes", 32);
+      if (!parsed.ok) return parsed;
+      next.suffixes = parsed.value;
+    }
+    if (input.group.announce !== undefined) {
+      if (typeof input.group.announce !== "boolean") {
+        return reject("group.announce", "发送更新内容必须是布尔值");
+      }
+      next.announce = input.group.announce;
+    }
+    out.group = {
+      id: typeof next.id === "string" ? next.id : "",
+      name: typeof next.name === "string" ? next.name : "",
+      folder: typeof next.folder === "string" ? next.folder : "",
+      suffixes: Array.isArray(next.suffixes) ? next.suffixes : [],
+      announce: typeof next.announce === "boolean" ? next.announce : true,
+    };
   }
 
   return { ok: true, value: out };
@@ -275,7 +332,35 @@ export function readSettings(store, dataDir) {
       checkedAt: Number.isFinite(probe.checkedAt) ? probe.checkedAt : null,
     };
   }
+  if (isPlainObject(parsed.group)) {
+    const group = parsed.group;
+    const id = typeof group.id === "string" ? group.id.replace(/\s+/g, "") : String(group.id ?? "");
+    const suffixes = [];
+    if (Array.isArray(group.suffixes)) {
+      for (const item of group.suffixes) {
+        if (typeof item !== "string") continue;
+        const suffix = item.trim().replace(/^\.+/, "").toLowerCase();
+        if (suffix && /^[a-z0-9]+$/.test(suffix) && !suffixes.includes(suffix)) suffixes.push(suffix);
+      }
+    }
+    out.group = {
+      // 群号坏掉就当没配：拿一串乱七八糟的号码去发消息只会得到一个失败。
+      id: /^\d{5,12}$/.test(id) ? id : "",
+      name: typeof group.name === "string" ? group.name.slice(0, 80) : "",
+      folder: typeof group.folder === "string" ? group.folder.slice(0, 40) : "",
+      suffixes,
+      // 没存过就默认开：发版不带说明反而奇怪。
+      announce: typeof group.announce === "boolean" ? group.announce : true,
+    };
+  }
   return out;
+}
+
+/** 发到群这项功能到底开没开：既要有群号，也要勾了至少一种安装包。 */
+export function groupUploadEnabled(settings) {
+  const group = settings && typeof settings === "object" ? settings.group : null;
+  // 传哪些文件由自动下载决定，所以这里只看“有没有选群”。
+  return Boolean(group && typeof group.id === "string" && /^\d{5,12}$/.test(group.id));
 }
 
 /** 写回一份已经校验过的设置。 */

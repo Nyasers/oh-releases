@@ -21,14 +21,15 @@ import "./downloads.css";
 import "./releases.css";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
 import { SettingsPanel } from "./settings-panel.js";
-import { DownloadsPanel } from "./downloads-panel.js";
+import { TasksPanel } from "./downloads-panel.js";
 
 /**
  * 主页（ui/releases.html 的脚本）。
  *
- * 两个视图共用这一张卡：
+ * 三个视图共用这一张卡：
  *   · 版本 —— 一页翻一个版本，最新的在前
- *   · 设置 —— 轮询间隔、自动下载、下载目录、镜像源
+ *   · 任务 —— 正在下载的、正在传到群的，混在一页
+ *   · 设置 —— 轮询间隔、自动下载、下载目录、镜像源、发到群
  *
  * 设置不再作为宿主设置窗里的独立标签页存在（manifest 里没有 contributes.settings），
  * 而是这一页的一个视图：它们读写的都是本 App 自己的库，放在一起比拆成两处更近。
@@ -254,7 +255,7 @@ function countBadge(counts) {
 
 /** 视图标识：版本内容与设置面板。 */
 const VIEW_RELEASES = "releases";
-const VIEW_DOWNLOADS = "downloads";
+const VIEW_TASKS = "tasks";
 const VIEW_SETTINGS = "settings";
 
 /**
@@ -374,7 +375,8 @@ function VersionHeader({ item, detail, isFresh }) {
       if (Number.isFinite(n) && n > 0) parts.push((KIND_LABEL[key] ?? key) + " " + n);
     }
   }
-  const published = formatIso(detail?.generatedAt ?? item?.generatedAt ?? null);
+  const generated = formatIso(detail?.generatedAt ?? item?.generatedAt ?? null);
+  const released = formatIso(detail?.releaseAt ?? item?.releaseAt ?? null);
 
   // digest 里的 version 与 tag 是同一件事的两种写法（"1.1.7-beta" 与 "v1.1.7-beta"）。
   // 只有两者确实不同时才单独列出来，否则标题下面会重复一遍版本号。
@@ -394,7 +396,8 @@ function VersionHeader({ item, detail, isFresh }) {
       "div",
       { className: "or-version__sub" },
       distinctVersion ? h("span", null, "版本 " + distinctVersion) : null,
-      published ? h("span", null, "发布于 " + published) : null,
+      generated ? h("span", null, "更新于 " + generated) : null,
+      released ? h("span", null, "发布于 " + released) : null,
       parts.length ? h("span", { className: "hs-badge" }, parts.join(" · ")) : null,
       item.previousTag ? h("span", null, "上一版 " + item.previousTag) : null,
     ),
@@ -446,8 +449,8 @@ function ItemEntry({ item, index }) {
   );
 }
 
-/** 附件行：文件名、大小、下载按钮、进度。 */
-function AssetRow({ tag, asset, progress, onDownload, downloading }) {
+/** 附件行：文件名、大小、下载按钮、进度；开了发群时还多一颗“传群”。 */
+function AssetRow({ tag, asset, progress, onDownload, downloading, upload, onUpload, groupEnabled }) {
   const size = formatBytes(asset.size);
   const state = progress?.state ?? null;
   const percent = progress ? percentOf(progress.done, progress.total ?? asset.size) : null;
@@ -492,6 +495,47 @@ function AssetRow({ tag, asset, progress, onDownload, downloading }) {
     );
   }
 
+  /**
+   * 发群那颗丸子。
+   *
+   * 只管“这份文件在群里的状态”，与下载状态无关：一份文件可以已经下好、
+   * 但没有传群，也可能没下载却已经在传（发群会自己先把文件弄下来）。
+   * 所以它是独立的一颗，不跟下载挤在同一个位置。
+   *
+   * 传成功的什么都不显示：正常状态下这一列不占位置，只有真出了问题才说话。
+   */
+  const uploadState = upload?.state ?? null;
+  const uploadPercent =
+    upload && Number.isFinite(upload.total) && upload.total > 0 && Number.isFinite(upload.sent)
+      ? Math.round((upload.sent / upload.total) * 100)
+      : null;
+  let uploadAction = null;
+  if (uploadState === "preparing" || uploadState === "uploading") {
+    uploadAction = h(
+      "span",
+      {
+        className: "or-pill or-pill--busy",
+        title:
+          uploadState === "preparing"
+            ? "正在准备传到群"
+            : "传群中" + (uploadPercent === null ? "" : " " + uploadPercent + "%"),
+      },
+      h(ProgressRing, { ratio: uploadPercent === null ? null : uploadPercent / 100 }),
+    );
+  } else if (uploadState === "failed") {
+    uploadAction = h(
+      Tooltip,
+      { content: upload?.error ?? "传到群失败" },
+      h(
+        "button",
+        { type: "button", className: "or-pill or-pill--failed", onClick: () => onUpload(tag, asset) },
+        "重传",
+      ),
+    );
+  // 发群是自动任务：这里不提供“现在就传”的入口。只有真出过错时才给重试，
+  // 而且只给那一份——用户不需要知道怎么手动发起一轮发版。
+  }
+
   return h(
     "li",
     { className: "or-asset" },
@@ -507,6 +551,7 @@ function AssetRow({ tag, asset, progress, onDownload, downloading }) {
         "div",
         { className: "or-asset__trailing" },
         size ? h("span", { className: "or-asset__size" }, size) : null,
+        uploadAction ? h("span", { className: "or-asset__slot" }, uploadAction) : null,
         h("span", { className: "or-asset__slot" }, action),
       ),
     ),
@@ -530,7 +575,27 @@ function formatSourceUrl(url) {
  * 所以这里自己承担“这是哪个 App”和那排操作。两个按钮放在第二行右侧，
  * 不占标题行——标题行留给版本状态，带宽更寛。
  */
-function StatusHead({ state, counts, onRefresh, onCheck, refreshing, checking, view, onViewChange }) {
+/**
+ * 「版本」标签。有未读新版本时在标题右边带一颗点。
+ *
+ * 与宿主卡片页按钮上那颗点是同一个事实（库里比已读锚点新的版本数），只是用户
+ * 已经在页面里时只看得到标签栏这一颗。
+ */
+function VersionTabLabel({ unread }) {
+  const count = Number(unread?.count) || 0;
+  if (count <= 0) return "版本";
+  return h(
+    "span",
+    {
+      className: "or-tab",
+      title: count > 1 ? "有 " + count + " 个新版本没看" : "有新版本没看",
+    },
+    "版本",
+    h("span", { className: "or-tab__dot", "aria-hidden": "true" }),
+  );
+}
+
+function StatusHead({ state, counts, unread, onRefresh, onCheck, refreshing, checking, view, onViewChange }) {
   const backfillRunning = state?.backfill?.state === "running";
   const backfillState = state?.backfill_state ?? 0;
   const lastCheck = relativeTime(Number(state?.last_check_at));
@@ -602,13 +667,13 @@ function StatusHead({ state, counts, onRefresh, onCheck, refreshing, checking, v
             { className: "or-head__views" },
             h(Tabs, {
               items: [
-                { value: VIEW_RELEASES, label: "版本" },
-                { value: VIEW_DOWNLOADS, label: "下载" },
+                { value: VIEW_RELEASES, label: h(VersionTabLabel, { unread }) },
+                { value: VIEW_TASKS, label: "任务" },
                 { value: VIEW_SETTINGS, label: "设置" },
               ],
               value: view,
               onChange: onViewChange,
-              ariaLabel: "切换版本、下载与设置",
+              ariaLabel: "切换版本、任务与设置",
               variant: "segmented",
             }),
           ),
@@ -626,6 +691,16 @@ function ReleasesCard() {
   const [index, setIndex] = React.useState(0);
   const [details, setDetails] = React.useState({});
   const [appState, setAppState] = React.useState(null);
+  /**
+   * 未读快照：库里比已读锚点新的版本数。真相在后端，这里只是它的镜像，
+   * 用来说「版本」标签要不要带点，以及判断用户此刻是不是已经看到最新一版。
+   */
+  const [unread, setUnread] = React.useState({
+    count: 0,
+    latestTag: null,
+    seenTag: null,
+    baseline: false,
+  });
   const [status, setStatus] = React.useState("loading");
   const [error, setError] = React.useState(null);
   const [detailError, setDetailError] = React.useState(null);
@@ -661,6 +736,20 @@ function ReleasesCard() {
    */
   const coldStartRef = React.useRef(false);
 
+  /**
+   * 列表、选中位置与“库里最新版本数”的最新值。
+   *
+   * mergeList 与哨兵轮询都靠它们判断“哪一条是新的、当前停在哪一版、库变了没有”，
+   * 而这两个回调被 useCallback([]) 固定住：读 state 只会读到挂载那一刻的闭包值。
+   */
+  const listRef = React.useRef(list);
+  listRef.current = list;
+  const indexRef = React.useRef(index);
+  indexRef.current = index;
+  const seenCountRef = React.useRef(null);
+  const unreadRef = React.useRef(unread);
+  unreadRef.current = unread;
+
   const currentItem = list.items[index] ?? null;
   const currentTag = currentItem?.tag ?? null;
   const currentDetail = currentTag ? details[currentTag] ?? null : null;
@@ -669,6 +758,7 @@ function ReleasesCard() {
     try {
       const next = await api("state");
       setAppState(next);
+      if (next?.unread) setUnread(next.unread);
       return next;
     } catch (err) {
       return null;
@@ -688,13 +778,32 @@ function ReleasesCard() {
    */
   const detailsRef = React.useRef({});
 
+  /**
+   * 正在飞的详情请求。
+   *
+   * 同一个 tag 可能同时被首屏、侧栏选择、列表重排各要一次，三个请求打同一条路由
+   * 只会浪费一次往返，还让后来的覆盖先到的。同一时刻只留一份，其余等它。
+   */
+  const inflightRef = React.useRef(new Map());
+
   const loadDetail = React.useCallback(async (tag, force) => {
     if (!tag) return null;
     if (!force && detailsRef.current[tag]) return detailsRef.current[tag];
-    const detail = await api("releases/" + encodeURIComponent(tag) + (force ? "?refresh=1" : ""));
-    detailsRef.current = { ...detailsRef.current, [tag]: detail };
-    setDetails(detailsRef.current);
-    return detail;
+    if (!force) {
+      const pending = inflightRef.current.get(tag);
+      if (pending) return pending;
+    }
+    const request = api("releases/" + encodeURIComponent(tag) + (force ? "?refresh=1" : ""))
+      .then((detail) => {
+        detailsRef.current = { ...detailsRef.current, [tag]: detail };
+        setDetails(detailsRef.current);
+        return detail;
+      })
+      .finally(() => {
+        inflightRef.current.delete(tag);
+      });
+    inflightRef.current.set(tag, request);
+    return request;
   }, []);
 
   /** 首屏：列表、状态、第一版详情一起拉。 */
@@ -713,6 +822,10 @@ function ReleasesCard() {
       const [page, state] = await Promise.all([loadPage(), api("state")]);
       setList({ items: page.items ?? [], total: page.total ?? 0, offset: 0 });
       setAppState(state);
+      // 哨兵的基线：这一次列表与库里的版本数已经对齐，下一次发现不同才是“库变了”。
+      seenCountRef.current = Number.isFinite(Number(state?.counts?.versions))
+        ? Number(state.counts.versions)
+        : null;
       setIndex(0);
       setStatus("ready");
 
@@ -786,30 +899,42 @@ function ReleasesCard() {
   /**
    * 合并新拉到的列表，并按 diff 标出新增项。
    *
-   * 内容完全没变就返回旧引用，避免无意义的 re-render（面板推送也会跟着少一次）。
+   * 内容完全没变就什么也不做，避免无意义的 re-render（面板推送也会跟着少一次）。
    */
   const mergeList = React.useCallback((incoming, total) => {
-    setList((prev) => {
-      const next = Array.isArray(incoming) ? incoming : [];
-      const known = new Set(prev.items.map((item) => item.tag));
-      const fresh = next.filter((item) => item?.tag && !known.has(item.tag)).map((item) => item.tag);
-      if (next.length === prev.items.length && next[0]?.tag === prev.items[0]?.tag) return prev;
+    const prev = listRef.current;
+    const next = Array.isArray(incoming) ? incoming : [];
+    if (next.length === prev.items.length && next[0]?.tag === prev.items[0]?.tag) return;
 
-      if (fresh.length > 0) {
-        setJustArrived((old) => {
-          const merged = new Set(old);
-          for (const tag of fresh) merged.add(tag);
-          return merged;
-        });
-        if (freshTimer.current) clearTimeout(freshTimer.current);
-        freshTimer.current = setTimeout(() => {
-          setJustArrived(new Set());
-          freshTimer.current = null;
-        }, 4000);
-      }
+    const known = new Set(prev.items.map((item) => item?.tag));
+    const fresh = next.filter((item) => item?.tag && !known.has(item.tag)).map((item) => item.tag);
 
-      return { items: next, total: Number(total) || next.length, offset: 0 };
-    });
+    if (fresh.length > 0) {
+      setJustArrived((old) => {
+        const merged = new Set(old);
+        for (const tag of fresh) merged.add(tag);
+        return merged;
+      });
+      if (freshTimer.current) clearTimeout(freshTimer.current);
+      freshTimer.current = setTimeout(() => {
+        setJustArrived(new Set());
+        freshTimer.current = null;
+      }, 4000);
+    }
+
+    /*
+     * index 记的是位置，列表一重排就会指到别人身上。
+     *
+     * 停在最新一版（index 0）时跟着新的第一版走，这就是用户期待的“有新版本就
+     * 显示新版本”；翻在旧版时按 tag 重新定位，不要把人悄悄换到一条没读过的版本上。
+     */
+    const prevTag = prev.items[indexRef.current]?.tag ?? null;
+    if (prevTag && indexRef.current !== 0) {
+      const at = next.findIndex((item) => item?.tag === prevTag);
+      if (at >= 0 && at !== indexRef.current) setIndex(at);
+    }
+
+    setList({ items: next, total: Number(total) || next.length, offset: 0 });
   }, []);
 
   /**
@@ -1044,6 +1169,108 @@ function ReleasesCard() {
     [loadState],
   );
 
+  /**
+   * 把一帧发群进度写进缓存里的详情。
+   *
+   * 后端每 2 秒推一次，重拉整份详情（含 digest、变更条目、附件清单）只为换
+   * 一行状态太奢侈。这里只改 groupUploads 那一列。
+   */
+  const applyUploadEvent = React.useCallback((payload) => {
+    const tag = payload?.tag;
+    const name = payload?.name;
+    const state = payload?.state;
+    if (!tag || !name || !state) return;
+    const detail = detailsRef.current[tag];
+    if (!detail) return;
+    const rows = Array.isArray(detail.groupUploads) ? detail.groupUploads.slice() : [];
+    const at = rows.findIndex((row) => row && row.name === name);
+    const prev = at >= 0 ? rows[at] : { tag, name, groupId: null, attempts: 0 };
+    const next = {
+      ...prev,
+      state,
+      sent: Number.isFinite(payload.sent) ? payload.sent : prev.sent ?? null,
+      total: Number.isFinite(payload.total) ? payload.total : prev.total ?? null,
+      fileId: typeof payload.fileId === "string" ? payload.fileId : prev.fileId ?? null,
+      error: typeof payload.error === "string" ? payload.error : null,
+      updatedAt: Date.now(),
+    };
+    if (at >= 0) rows[at] = next;
+    else rows.push(next);
+    detailsRef.current = { ...detailsRef.current, [tag]: { ...detail, groupUploads: rows } };
+    setDetails(detailsRef.current);
+  }, []);
+
+  /** 一次把整张发群状态表盖到缓存里（轮询路径用）。 */
+  const applyUploadRows = React.useCallback((tag, rows) => {
+    if (!tag || !Array.isArray(rows)) return;
+    const detail = detailsRef.current[tag];
+    if (!detail) return;
+    detailsRef.current = { ...detailsRef.current, [tag]: { ...detail, groupUploads: rows } };
+    setDetails(detailsRef.current);
+  }, []);
+
+  /**
+   * 上传期间自己轮询状态表。
+   *
+   * 事件通道要 app/events.emit 授权，本 App 没声明它（见 README 的“未读提醒”一节），
+   * 所以进度不能只靠事件：只要有任务在跑，就每 2.5 秒拉一小张表。传完自动停。
+   */
+  React.useEffect(() => {
+    if (!currentTag || !currentDetail) return undefined;
+    const rows = Array.isArray(currentDetail.groupUploads) ? currentDetail.groupUploads : [];
+    const busy = rows.some(
+      (row) => row && (row.state === "preparing" || row.state === "uploading"),
+    );
+    if (!busy) return undefined;
+    const timer = setInterval(() => {
+      api("group/uploads?tag=" + encodeURIComponent(currentTag))
+        .then((payload) => applyUploadRows(currentTag, payload?.items))
+        .catch(() => {
+          // 拉不到就先不更新：下一拍再试，不把状态判死。
+        });
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [currentTag, currentDetail, applyUploadRows]);
+
+  /** 手上传一份。传多少、传多久都在后台，这里只负责把意图发出去。 */
+  const onUpload = React.useCallback(
+    async (tag, asset) => {
+      setNotice(null);
+      try {
+        await postJson("group/upload", { tag, name: asset.name });
+        setNotice("已重新排上 " + asset.name + "，传完会在群里说一声。");
+        // 先本地标一步，那一行的丸子立刻回到“传中”，还顺手启动进度轮询。
+        applyUploadEvent({ tag, name: asset.name, state: "preparing" });
+      } catch (err) {
+        setNotice("重试失败：" + err.message, "warn");
+      }
+    },
+    [applyUploadEvent],
+  );
+
+  /**
+   * 重试发群：把这一版里失败的、以及没开始的都重排一遍。
+   *
+   * 页面上不提供“现在就传”：发群是自动化的事。但中断或失败之后总得有个出口，
+   * 这个按钮就是那个出口。后端会跳过已经传成功的，只补缺的。
+   */
+  const [retryingGroup, setRetryingGroup] = React.useState(false);
+  const onRetryGroup = React.useCallback(async () => {
+    if (!currentTag) return;
+    setRetryingGroup(true);
+    setNotice(null);
+    try {
+      await postJson("group/upload", { tag: currentTag });
+      const rows = await api("group/uploads?tag=" + encodeURIComponent(currentTag));
+      applyUploadRows(currentTag, rows?.items);
+      setNotice("已重新把这一版排上传，进度会自己更新。");
+    } catch (err) {
+      setNotice("重试失败：" + err.message, "warn");
+    } finally {
+      setRetryingGroup(false);
+    }
+  }, [currentTag, applyUploadRows]);
+
   /** 下载所有可安装的程序：只拿安装包，不含压缩包与清单。 */
   const onDownloadAll = React.useCallback(async () => {
     const assets = (currentDetail?.assets ?? []).filter(
@@ -1096,6 +1323,8 @@ function ReleasesCard() {
         .catch(() => {});
     });
     subscribe("oh-releases:download", () => loadState());
+    // 发群进度只改附件行的状态，不重拉详情：后端每 2 秒推一次，整份重拉太奢侈。
+    subscribe("oh-releases:group-upload", (payload) => applyUploadEvent(payload));
     subscribe("oh-releases:release", () => {
       loadState();
       loadPage()
@@ -1112,13 +1341,140 @@ function ReleasesCard() {
         }
       }
     };
-  }, [loadState]);
+  }, [loadState, loadPage, mergeList, applyUploadEvent]);
+
+  /**
+   * 当前版本换了、手头却没有它的详情时去取。
+   *
+   * 详情只由 goTo 与首屏发，而列表会因新版本入库而重排：index 0 换人、按 tag
+   * 重定位到别的行，currentTag 都跟着变。少了这一步，新版本出现后正文会一直
+   * 停在“正在读这一版的内容…”。
+   */
+  React.useEffect(() => {
+    if (status !== "ready" || !currentTag) return;
+    if (detailsRef.current[currentTag]) return;
+    setDetailError(null);
+    loadDetail(currentTag, false).catch((err) => setDetailError(err));
+  }, [status, currentTag, loadDetail]);
+
+  /**
+   * 数据哨兵：页面可见时对一次库里的版本数。
+   *
+   * 后端的 oh-releases:release / oh-releases:backfill 事件要 app/events.emit
+   * 授权（默认关闭），拿不到授权时一条也送不到页面。那时如果没有自己的轮询，
+   * 新版本就只能靠用户点“刷新”或重开卡才出现；而下载页自己在轮询，照常更新，
+   * 看上去就像“只有下载页是活的”。
+   *
+   * 一跳只读一次 /state（本进程内查库计数），拿到 counts.versions 与上次对一下，
+   * 变了才去拉列表。页面不可见时不发请求；切回可见时补一拍。
+   */
+  const SENTINEL_MS = 10000;
+
+  React.useEffect(() => {
+    if (status !== "ready") return undefined;
+    let stopped = false;
+
+    const tick = async () => {
+      if (stopped) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const state = await loadState();
+      if (stopped || !state) return;
+      const count = Number(state?.counts?.versions);
+      if (!Number.isFinite(count)) return;
+      const seen = seenCountRef.current;
+      seenCountRef.current = count;
+      // 第一拍只对齐基线：boot 刚拉过列表，这时候重拉一次没有信息量。
+      if (seen === null || seen === count) return;
+      const page = await loadPage();
+      if (stopped) return;
+      mergeList(page.items, page.total);
+    };
+
+    const timer = setInterval(() => {
+      void tick();
+    }, SENTINEL_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void tick();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [status, loadState, loadPage, mergeList]);
+
+  /**
+   * 页面是否在前台。
+   *
+   * 卡可能挂在后台（切到别的应用时 iframe 还在），React 不因此停渲染。已读判定
+   * 得看人是不是真在看：不可见时到了新版本也照样点亮，不要替人翻过那一页。
+   */
+  const [pageVisible, setPageVisible] = React.useState(() =>
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden",
+  );
+
+  React.useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    const onVisibility = () => setPageVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  /**
+   * 停在最新一版就算看过。
+   *
+   * 判据是「视图在版本、位置是第一版、页面在前台、列表已经就绪」。翻在旧版时
+   * 不算：那一刻用户在看历史，没有理由替他把更新的那些标成已读。
+   *
+   * 「已读」只有后端那一条路：前端不存标记，也不自己算数量，发一个 POST /seen
+   * 让后端把锚点写进库，顺带把宿主卡片页按钮上那颗点灭掉。
+   */
+  const seenSentRef = React.useRef(null);
+  React.useEffect(() => {
+    if (status !== "ready" || view !== VIEW_RELEASES || index !== 0) return;
+    if (!pageVisible) return;
+    const latestTag = list.items[0]?.tag ?? null;
+    if (!latestTag) return;
+    const current = unreadRef.current;
+    // 已经对齐（无未读、且锚点就是这一版）就不必再问一次。
+    if (current?.latestTag === latestTag && Number(current?.count) === 0) return;
+    // 同一个 tag 只发一次：/state 每十秒回来一次，不能每跳一下都写库。
+    if (seenSentRef.current === latestTag) return;
+    seenSentRef.current = latestTag;
+    postJson("seen", {})
+      .then((result) => {
+        if (result?.unread) setUnread(result.unread);
+      })
+      .catch(() => {
+        // 没写成不是用户的错：松开这个门，下次 /state 回来再试一次。
+        if (seenSentRef.current === latestTag) seenSentRef.current = null;
+      });
+  }, [status, view, index, list.items, pageVisible]);
+
+  /**
+   * 未读快照一变，就让后端把卡片页按钮上的点重画一次。
+   *
+   * 后端是那颗点的唯一写入者，页面只报告「快照变了」。页面重载会把宿主的 chrome
+   * 描述带回默认、点也跟着没；而快照会从初值变成库里的真实值，这一跳正好把它补回来。
+   * 已经对齐时后端读一次就返回，不写。
+   */
+  const unreadKey = (Number(unread?.count) || 0) + "|" + (unread?.latestTag ?? "");
+  const unreadKeyRef = React.useRef(null);
+  React.useEffect(() => {
+    if (status !== "ready") return;
+    if (unreadKeyRef.current === unreadKey) return;
+    unreadKeyRef.current = unreadKey;
+    postJson("activity", {}).catch(() => {});
+  }, [status, unreadKey]);
 
   // ---- 渲染
 
   const head = h(StatusHead, {
     state: appState,
     counts: appState?.counts ?? { versions: list.total },
+    unread,
     onRefresh,
     onCheck,
     refreshing,
@@ -1133,7 +1489,7 @@ function ReleasesCard() {
    * 和设置共用外层的滚动容器与间距，只是内容不同。下载列表可能很长，
    * 所以它自带滚动而不是把整张卡拉高。
    */
-  if (view === VIEW_DOWNLOADS) {
+  if (view === VIEW_TASKS) {
     return h(
       "div",
       { className: "or-card" },
@@ -1144,7 +1500,7 @@ function ReleasesCard() {
         h(
           "div",
           { className: "or-set-view" },
-          h(DownloadsPanel, { onToast: (message, tone) => setNotice(message, tone) }),
+          h(TasksPanel, { onToast: (message, tone) => setNotice(message, tone) }),
         ),
       ),
     );
@@ -1245,6 +1601,16 @@ function ReleasesCard() {
     if (record && typeof record.key === "string") assetProgress[record.key] = record;
   }
 
+  /** 这个版本各份文件的发群状态，按文件名索引。 */
+  const uploadsByName = {};
+  for (const row of Array.isArray(currentDetail?.groupUploads) ? currentDetail.groupUploads : []) {
+    if (row && typeof row.name === "string") uploadsByName[row.name] = row;
+  }
+  /** 失败或中断的那几份：只有它们才需要重试入口。 */
+  const failedUploads = (Array.isArray(currentDetail?.groupUploads) ? currentDetail.groupUploads : []).filter(
+    (row) => row && row.state === "failed",
+  );
+
   /**
    * 资产区：安装包 / 压缩包 / 清单与校验，三组平行。
    *
@@ -1280,6 +1646,8 @@ function ReleasesCard() {
                   progress: assetProgress[currentTag + "/" + asset.name] ?? null,
                   onDownload,
                   downloading: Boolean(downloading[currentTag + "/" + asset.name]),
+                  upload: uploadsByName[asset.name] ?? null,
+                  onUpload,
                 }),
               ),
             ),
@@ -1295,6 +1663,23 @@ function ReleasesCard() {
         h("h2", { className: "hs-heading" }, "资产"),
         h("span", { className: "hs-caption" }, currentDetail.assets.length + " 个文件"),
       ),
+      // 发群是自动任务，平时这里不出声；有失败或中断才给一行提示与重试。
+      failedUploads.length
+        ? h(
+            "div",
+            { className: "or-asset-retry" },
+            h(
+              "span",
+              { className: "or-asset-retry__text" },
+              failedUploads.length + " 份没传进群" + (failedUploads[0]?.error ? "：" + failedUploads[0].error : ""),
+            ),
+            h(
+              Button,
+              { variant: "secondary", size: "sm", loading: retryingGroup, onClick: onRetryGroup },
+              "重试发群",
+            ),
+          )
+        : null,
       group(
         "installers",
         "安装包",
