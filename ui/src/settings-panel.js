@@ -558,7 +558,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
   const [pushing, setPushing] = React.useState(false);
   const [pushNote, setPushNote] = React.useState(null);
 
-  const pushLatest = async () => {
+  const pushLatest = async (part) => {
     if (pushing) return;
     setPushing(true);
     setPushNote(null);
@@ -572,9 +572,13 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
       await api("group/upload", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ tag: latest.tag }),
+        body: JSON.stringify({ tag: latest.tag, part }),
       });
-      setPushNote("已排上 " + latest.tag + "，进度看主页上的资产行。");
+      setPushNote(
+        part === "summary"
+          ? "已把 " + latest.tag + " 的摘要卡发到群里。"
+          : "已把 " + latest.tag + " 的文件卡排上，传完会发。",
+      );
     } catch (error) {
       setPushNote("没发起成功：" + (error?.message ?? "未知错误"));
     } finally {
@@ -721,17 +725,32 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
     }),
     h(SettingsRow, {
       label: "手动发一次",
-      hint: pushNote ?? "把最新一版重新发到群。缺的文件会先补下载、已传的不重传；卡会重发一张。",
+      hint: pushNote ?? "把最新一版单独发一张卡：摘要卡只发内容，文件卡补齐文件后发、带 SHA256SUMS。",
       control: h(
-        Button,
-        {
-          variant: "secondary",
-          size: "sm",
-          loading: pushing,
-          disabled: !online || !group.id,
-          onClick: pushLatest,
-        },
-        "把最新一版发到群",
+        "div",
+        { style: { display: "flex", gap: "8px" } },
+        h(
+          Button,
+          {
+            variant: "secondary",
+            size: "sm",
+            loading: pushing,
+            disabled: !online || !group.id,
+            onClick: () => pushLatest("summary"),
+          },
+          "发摘要卡",
+        ),
+        h(
+          Button,
+          {
+            variant: "secondary",
+            size: "sm",
+            loading: pushing,
+            disabled: !online || !group.id,
+            onClick: () => pushLatest("files"),
+          },
+          "发文件卡",
+        ),
       ),
     }),
   );
