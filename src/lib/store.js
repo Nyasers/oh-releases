@@ -85,6 +85,42 @@ CREATE TABLE IF NOT EXISTS state (
 
 const sha256 = (text) => createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
 
+/**
+ * 版本 tag 的比较：按点、连字符切段，数字段按数值比，字母段按字典序。
+ *
+ * 只用在「发布时间分不出先后」的兜底上：上游发版时可能让两个 tag 共用一份
+ * digest（generatedAt 相同、previousTag 也相同），这时版本号就是唯一的次序证据。
+ * 返回负数表示 a 更旧。
+ */
+function compareTags(a, b) {
+  const split = (tag) =>
+    String(tag ?? "")
+      .replace(/^v/i, "")
+      .split(/[.\-+]/)
+      .filter(Boolean);
+  const left = split(a);
+  const right = split(b);
+  const depth = Math.max(left.length, right.length);
+  for (let i = 0; i < depth; i += 1) {
+    const x = left[i];
+    const y = right[i];
+    // 段用完了算更旧：1.6.1-rc 排在 1.6.1 前面。
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const xn = /^\d+$/.test(x) ? Number(x) : null;
+    const yn = /^\d+$/.test(y) ? Number(y) : null;
+    if (xn !== null && yn !== null) {
+      if (xn !== yn) return xn < yn ? -1 : 1;
+      continue;
+    }
+    // 同一位置上数字段比字母段新：1.6.1 排在 1.6.1-beta 之后。
+    if (xn !== null) return 1;
+    if (yn !== null) return -1;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
 /** body 解析不出来时不要把整页读崩：返回 null，调用方自己决定怎么显示。 */
 function parseBody(body) {
   try {
@@ -332,77 +368,122 @@ export function openStore(dataDir) {
     /**
      * 版本列表，最新的在前，limit/offset 分页。
      *
-     * 顺序分两层：
+     * 库里的 previous_tag 不是一条链，是一片林：同一段链尾可以被多个版本指到
+     * （上游发新版本时可能沿用上一版的 previousTag，实测 v1.6.0-beta 与
+     * v1.6.1-beta 的 previousTag 都是 v1.5.118-beta）。所以这里做一次拓扑归并，
+     * 而不是「一个链头走到底，再走下一个链头」：
      *
-     *   1. **链内按链序**：沿 previous_tag 从链头往下走。同一条链里的先后是上游
-     *      自己声明的（digest 里的 previousTag），比任何本地时间都可信。
-     *   2. **链间按发布时间**：断口会把一整个系列切成多条链（回溯中途停过、或者
-     *      库是分段回填的）。这时按「这条链头那个版本自己声明的 generatedAt」降序接上
-     *      ——不能按入库先后排，因为入库先后只说明「哪一轮回溯先跑」，与发布时间
-     *      没有关系：分段回填时先跑的那段可能是较旧的一段（实测库里三条链入库时间
-     *      只差一秒，最新那条反而是中间入库的）。
+     *   1. 每个版本等待它的所有后继（把它当 previousTag 的那些）先出列；
+     *   2. 出列的候选里挑发布时间最新的那个——同一条链里的先后由上游声明，
+     *      跨链的先后由各版本自己的 generatedAt 决定；
+     *   3. 出列后把它指向的上一版入列。
      *
-     * 缺 generatedAt 时回落到入库时间，再回落到 tag，保证排序始终是确定的。
+     * 旧实现按整条链依次输出，共用链尾的第二个链头只能等第一条链走完才被接上：
+     * 最新版本因此落到列表第 37 位（v0.416.x 与 v0.412.x 之间），首屏看不见。
+     *
+     * 并列时按版本号降序，再按入库先后。「发布时间相同」在上游是常态——两个 tag
+     * 共用一份 digest，只有版本号能分出谁新。缺 generatedAt 的版本排在有时日的
+     * 之后。取够 offset+limit 就停，不必为第一屏把整库解析一遍。
      */
     listVersions({ limit = 20, offset = 0 } = {}) {
       const links = stmt.allLinks.all();
       const prevOf = new Map();
-      const pointed = new Set();
+      const fetchedOf = new Map();
       for (const row of links) {
         prevOf.set(row.tag, row.previous_tag ?? null);
-        if (row.previous_tag) pointed.add(row.previous_tag);
+        fetchedOf.set(row.tag, row.fetched_at ?? 0);
       }
-      // 链头的发布时间：读它那一条 digest 的 generatedAt（不在 links 查询里，按需查）。
-      const headTimeOf = (row) => {
-        let iso = null;
-        try {
-          const full = stmt.getVersion.get(row.tag);
-          const digest = full ? parseBody(full.body) : null;
-          iso = digest && typeof digest.generatedAt === "string" ? digest.generatedAt : null;
-        } catch {
-          iso = null;
-        }
-        const ms = iso ? Date.parse(iso) : NaN;
-        return Number.isFinite(ms) ? ms : null;
-      };
-      // 头 = 没有任何行把它当上一版。多条链时按链头的发布时间降序（新链在前）。
-      const heads = links
-        .filter((row) => !pointed.has(row.tag))
-        .map((row) => ({ tag: row.tag, publishedAt: headTimeOf(row), fetchedAt: row.fetched_at }))
-        .sort((a, b) => {
-          if (a.publishedAt !== null && b.publishedAt !== null && a.publishedAt !== b.publishedAt) {
-            return b.publishedAt - a.publishedAt;
-          }
-          // 任一方没有发布时间：它排在有日期的后面（日期是更强的证据），彼此按入库先后。
-          if (a.publishedAt === null && b.publishedAt !== null) return 1;
-          if (a.publishedAt !== null && b.publishedAt === null) return -1;
-          return a.fetchedAt - b.fetchedAt || (a.tag < b.tag ? -1 : 1);
-        })
-        .map((row) => row.tag);
 
-      const ordered = [];
-      const seen = new Set();
-      for (const head of heads) {
-        let cur = head;
-        while (cur && prevOf.has(cur) && !seen.has(cur)) {
-          seen.add(cur);
-          ordered.push(cur);
-          cur = prevOf.get(cur);
+      // 发布时间按需解析，每条 digest 只解析一次：取一屏列表不该把全库 JSON 读一遍。
+      const dates = new Map();
+      const publishedAtOf = (tag) => {
+        if (dates.has(tag)) return dates.get(tag);
+        let ms = null;
+        try {
+          const full = stmt.getVersion.get(tag);
+          const digest = full ? parseBody(full.body) : null;
+          const iso = digest && typeof digest.generatedAt === "string" ? digest.generatedAt : null;
+          const parsed = iso ? Date.parse(iso) : NaN;
+          ms = Number.isFinite(parsed) ? parsed : null;
+        } catch {
+          ms = null;
         }
+        dates.set(tag, ms);
+        return ms;
+      };
+
+      // 后继计数：值归零的版本才轮到出列。
+      const childCount = new Map();
+      for (const tag of prevOf.keys()) childCount.set(tag, 0);
+      for (const row of links) {
+        const prev = row.previous_tag;
+        if (prev && childCount.has(prev)) childCount.set(prev, childCount.get(prev) + 1);
       }
-      // 成环或指向已不在库里的行留下的孤儿：接在尾部，按入库顺序。
-      for (const row of links.slice().sort((a, b) => a.fetched_at - b.fetched_at)) {
-        if (!seen.has(row.tag)) {
-          seen.add(row.tag);
-          ordered.push(row.tag);
+
+      const candidate = (tag) => ({
+        tag,
+        previousTag: prevOf.get(tag) ?? null,
+        publishedAt: publishedAtOf(tag),
+        fetchedAt: fetchedOf.get(tag) ?? 0,
+      });
+
+      // 排序：日期降序 → 版本号降序 → 入库先后 → tag，全程确定。
+      const compare = (a, b) => {
+        if (a.publishedAt !== null && b.publishedAt !== null && a.publishedAt !== b.publishedAt) {
+          return b.publishedAt - a.publishedAt;
         }
-      }
+        if (a.publishedAt === null && b.publishedAt !== null) return 1;
+        if (a.publishedAt !== null && b.publishedAt === null) return -1;
+        const byTag = compareTags(b.tag, a.tag);
+        if (byTag !== 0) return byTag;
+        if (a.fetchedAt !== b.fetchedAt) return b.fetchedAt - a.fetchedAt;
+        return a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0;
+      };
 
       const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
       const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+      const need = safeOffset + safeLimit;
+
+      const ready = [];
+      for (const [tag, n] of childCount) {
+        if (n === 0) ready.push(candidate(tag));
+      }
+
+      const ordered = [];
+      const emitted = new Set();
+      while (ready.length && ordered.length < need) {
+        let bestAt = 0;
+        for (let i = 1; i < ready.length; i += 1) {
+          if (compare(ready[i], ready[bestAt]) < 0) bestAt = i;
+        }
+        const [best] = ready.splice(bestAt, 1);
+        if (emitted.has(best.tag)) continue;
+        emitted.add(best.tag);
+        ordered.push(best.tag);
+        const prev = best.previousTag;
+        if (prev && childCount.has(prev)) {
+          const left = childCount.get(prev) - 1;
+          childCount.set(prev, left);
+          if (left === 0) ready.push(candidate(prev));
+        }
+      }
+
+      // 成环、或 previous_tag 指向库外留下的死结：入不了列，按日期接在尾部。
+      if (ordered.length < need) {
+        const rest = links
+          .filter((row) => !emitted.has(row.tag))
+          .map((row) => candidate(row.tag))
+          .sort(compare);
+        for (const item of rest) {
+          if (ordered.length >= need) break;
+          emitted.add(item.tag);
+          ordered.push(item.tag);
+        }
+      }
+
       const slice = ordered.slice(safeOffset, safeOffset + safeLimit);
       const items = slice.map((tag) => summarize(stmt.getVersion.get(tag)));
-      return { items, total: ordered.length, limit: safeLimit, offset: safeOffset };
+      return { items, total: links.length, limit: safeLimit, offset: safeOffset };
     },
 
     /** 认下一个没有 digest 的 tag。断口只探一次。 */

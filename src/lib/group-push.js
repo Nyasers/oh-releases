@@ -425,10 +425,26 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     // 重装弄乱，而群文件是实打实的。问不到时才退回信记账。
     const wasPresent = await remoteHas(group, name);
     if (!force && (wasPresent === true || (wasPresent === null && sameGroupDone))) {
-      // 幂等：群里已经有这份，就把它的 file_id / md5 / size 一并带回去，
-      // 让跳过的那份也能进文件段，而不是退回纯文字。
+      // 幂等 + 对账：群里已经有这份，从列表补 file_id/md5/size（让跳过的也能进文件段）；
+      // 同时把卡在 uploading 的行顺手扶正成 done（进程重载、假失败那摊）。
       const names = wasPresent === true ? await remoteNames(group) : null;
       const info = names ? names.get(name) : null;
+      if (existing && existing.state !== "done") {
+        record({
+          tag,
+          name,
+          groupId: group.id,
+          state: "done",
+          jobId: existing.jobId ?? null,
+          fileId: info?.fileId ?? existing.fileId ?? null,
+          sent: existing.sent ?? null,
+          total: existing.total ?? null,
+          attempts: existing.attempts ?? 0,
+          error: null,
+          updatedAt: Date.now(),
+        });
+        progressEvent(tag, name, "done", { fileId: info?.fileId ?? existing.fileId ?? null });
+      }
       return {
         ok: true,
         skipped: "already-uploaded",
@@ -569,6 +585,107 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     } finally {
       inflight.delete(key);
     }
+  }
+
+  /**
+   * 收尾上一轮进程留下的未完成行。
+   *
+   * 进度是 App 进程自己轮询写库的，而传输在协议端跑。进程在传的过程中重载或崩溃，
+   * 协议端照样把文件传完，库里那一行却永远停在 uploading：页面一直转圈，十五分钟后
+   * 被 sweepStaleUploads 扫成「中断，可以重试」，可文件早在群里了。
+   *
+   * 这里做一次对账，证据优先：
+   *   1. 协议端还认得这个 job 且已 done  → done（带上 file_id 与真实大小）
+   *   2. 协议端说还在跑                  → 不动，让它自己的轮询收尾
+   *   3. 群文件里有同名文件              → done（传完了但没人记账）
+   *   4. 都问不到、也都没有              → failed，页面给出重试入口
+   *
+   * 开机时 maxAgeMs 取 0：这一刻所有 preparing/uploading 都必然是本进程之前留下的。
+   * 查到「已经进了群」而库里还挂着失败的行，也一并扶正成 done。
+   */
+  async function reconcileInterrupted({ maxAgeMs = 0, now = Date.now() } = {}) {
+    const { group, enabled } = describeGroup();
+    const rows = store
+      .listGroupUploads(200)
+      .filter((row) => row.state === "preparing" || row.state === "uploading")
+      .filter((row) => now - Number(row.updatedAt ?? 0) >= maxAgeMs);
+    if (!rows.length) return { checked: 0, done: 0, failed: 0, running: 0 };
+
+    const sameGroup = (row) => enabled && String(row.groupId) === String(group.id);
+    let remote = null; // 群文件清单一次就够，各行共用
+    let done = 0;
+    let failed = 0;
+    let running = 0;
+
+    for (const row of rows) {
+      if (row.jobId) {
+        const job = await uploadJob(sdk, row.jobId);
+        if (job.ok && job.state === "done") {
+          const fileId =
+            job.result && typeof job.result.file_id === "string" ? job.result.file_id : row.fileId ?? null;
+          record({
+            tag: row.tag,
+            name: row.name,
+            groupId: row.groupId,
+            state: "done",
+            jobId: row.jobId,
+            fileId,
+            sent: job.sent ?? row.sent ?? null,
+            total: job.total ?? row.total ?? null,
+            attempts: row.attempts ?? 0,
+            error: null,
+            updatedAt: now,
+          });
+          done += 1;
+          continue;
+        }
+        // 还在传：交给它自己的轮询写结果，这里不插手。
+        if (job.ok && (job.state === "running" || job.state === "queued")) {
+          running += 1;
+          continue;
+        }
+      }
+
+      // 任务号已经问不到（协议端重启、队列淘汰）时，以群文件为准。
+      if (sameGroup(row)) {
+        if (remote === null) remote = await remoteNames(group, { fresh: true });
+        if (remote && remote.has(row.name)) {
+          const total = Number.isFinite(row.total) ? row.total : null;
+          record({
+            tag: row.tag,
+            name: row.name,
+            groupId: row.groupId,
+            state: "done",
+            jobId: row.jobId ?? null,
+            fileId: row.fileId ?? null,
+            sent: total,
+            total,
+            attempts: row.attempts ?? 0,
+            error: null,
+            updatedAt: now,
+          });
+          done += 1;
+          continue;
+        }
+      }
+
+      record({
+        tag: row.tag,
+        name: row.name,
+        groupId: row.groupId,
+        state: "failed",
+        jobId: row.jobId ?? null,
+        sent: row.sent ?? null,
+        total: row.total ?? null,
+        attempts: row.attempts ?? 0,
+        error: "上传中断（进程重启或任务丢失），可以重试",
+        updatedAt: now,
+      });
+      failed += 1;
+    }
+
+    remoteCache = null;
+    return { checked: rows.length, done, failed, running };
   }
 
   /** 机器人自己的 uin 与昵称：合并转发的节点只能挂它。 */
@@ -857,5 +974,5 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     };
   }
 
-  return { pushVersion, pushAsset, announceSummary, enabled: () => describeGroup().enabled };
+  return { pushVersion, pushAsset, announceSummary, reconcileInterrupted, enabled: () => describeGroup().enabled };
 }

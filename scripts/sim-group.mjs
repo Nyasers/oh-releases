@@ -16,6 +16,11 @@
  *   9. 指定的群文件夹：先换成 id 再传，且只列一次根目录
  *  10. 文件夹不存在且建不出来：报清楚，不改传根目录
  *  11. 日期、计数、上一版都进第一条消息
+ *  12. 中断的上传扫成失败，才有人能重试
+ *  13. 同一版只吆喝一次（含“传哪些文件看实际下载”、“最后一份补齐才发卡”）
+ *  14. 关掉发送更新内容：只传文件
+ *  15. 传完了但没人记账：开机对账把行扶成 done，真没传成的才判中断
+ *  16. 重试一份群里已有的文件：假失败回写成 done，不重传
  *
  * 用法：node scripts/sim-group.mjs
  */
@@ -783,6 +788,54 @@ async function main() {
       JSON.stringify(bareOut.results),
     );
     check("这一个还没发过卡，补发一张", bare.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
+  });
+
+  await scenario("15. 传完了但没人记账：开机对账把三行扶正", async ({ store }) => {
+    const STAMP = Date.now() - 5 * 60 * 1000;
+    // a：协议端说 done（传完了，进程早就不在了）
+    store.saveGroupUpload({ tag: "v1.2.3", name: "a.exe", groupId: "995019322", state: "uploading", jobId: "j1", sent: 400, total: 1000, updatedAt: STAMP });
+    // b：协议端已经不认得这个 job 了，但群文件里有同名文件
+    store.saveGroupUpload({ tag: "v1.2.3", name: "b.exe", groupId: "995019322", state: "uploading", jobId: "missing", sent: 400, total: 1000, updatedAt: STAMP });
+    // c：两样都没有——真的没传成
+    store.saveGroupUpload({ tag: "v1.2.3", name: "c.exe", groupId: "995019322", state: "preparing", updatedAt: STAMP });
+
+    const sdk = makeSdk({ plans: { j1: ["done"] }, filesByFolder: { "": ["b.exe"] } });
+    const events = [];
+    const pusher = createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup(),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      onEvent: (type, payload) => events.push({ type, payload }),
+    });
+
+    const result = await pusher.reconcileInterrupted();
+    check("三条都查了", result.checked === 3, JSON.stringify(result));
+    check("两条被确认为已传完", result.done === 2, JSON.stringify(result));
+    check("一条真的是中断", result.failed === 1, JSON.stringify(result));
+
+    const byName = Object.fromEntries(store.listGroupUploadsForTag("v1.2.3").map((row) => [row.name, row]));
+    check("job 说 done 的那行带着 file_id", byName["a.exe"]?.state === "done" && byName["a.exe"]?.fileId === "FILE-j1", JSON.stringify(byName["a.exe"]));
+    check("finish 后的 sent/total 用协议端的数", byName["a.exe"]?.sent === 1000 && byName["a.exe"]?.total === 1000, JSON.stringify(byName["a.exe"]));
+    check("群文件里有的那行也扶成 done", byName["b.exe"]?.state === "done", JSON.stringify(byName["b.exe"]));
+    check("真没传成的那行报中断", byName["c.exe"]?.state === "failed" && /中断/.test(String(byName["c.exe"]?.error)), JSON.stringify(byName["c.exe"]));
+  });
+
+  await scenario("16. 重试一份群里已有的文件：假失败回写成 done", async ({ store }) => {
+    // 传完之后进程重载，行停在 failed（已被扫过）；此时群里其实已经有这份文件。
+    store.saveGroupUpload({ tag: "v1.2.3", name: "a.exe", groupId: "995019322", state: "failed", attempts: 1, error: "上传中断（进程重启或任务丢失），可以重试", updatedAt: Date.now() - 1000 });
+    const sdk = makeSdk({ filesByFolder: { "": ["a.exe"] } });
+    const pusher = createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    });
+    const out = await pusher.pushAsset("v1.2.3", "a.exe");
+    check("不重传", out.ok === true && out.skipped === "already-uploaded", JSON.stringify(out));
+    check("状态回写成 done", store.getGroupUpload("v1.2.3", "a.exe")?.state === "done", JSON.stringify(store.getGroupUpload("v1.2.3", "a.exe")));
+    check("错误原因清掉", store.getGroupUpload("v1.2.3", "a.exe")?.error === null);
+    check("没有真的入队", !sdk.calls.some((call) => call.payload.action === "hana.upload_group_file"));
   });
 
   await scenario("14. 关掉发送更新内容：只传文件", async ({ store }) => {
