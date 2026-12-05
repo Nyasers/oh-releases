@@ -566,11 +566,13 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
         ? digest.items
         : [];
     const previousTag = previousTagOf(version, detail);
+    // 发布时间取自 GitHub Release（poll 时从 atom 记下的 release_at）；取不到才退回 digest 生成时间。
+    const releaseAt = store.getState("release_at:" + version.tag, null);
     const self = await resolveSelf();
     const nodes = buildSummaryNodes({
       tag: version.tag,
       version: typeof version.version === "string" ? version.version : null,
-      publishedAt: digest.generatedAt ?? null,
+      publishedAt: releaseAt ?? digest.generatedAt ?? null,
       summary: version.summary?.zh ?? digest.summary?.zh ?? "",
       items,
       senderName: self.nickname,
@@ -580,12 +582,15 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
 
     const label = typeof version.version === "string" ? version.version : version.tag;
     const itemCount = Array.isArray(items) ? items.length : 0;
-    const published = formatPublished(digest.generatedAt);
+    // 两行时间：更新于是 digest 生成时间，发布于才是 GitHub Release 的时间。
+    const updatedText = formatPublished(digest.generatedAt);
+    const releasedText = formatPublished(releaseAt);
     const news = [];
     if (itemCount > 0) {
       news.push(previousTag ? "自 " + previousTag + " 起 " + itemCount + " 项更新" : "共 " + itemCount + " 项更新");
     }
-    if (published) news.push("发布于 " + published);
+    if (updatedText) news.push("更新于 " + updatedText);
+    if (releasedText) news.push("发布于 " + releasedText);
     const preview = { source: "HanaAgent " + label, news: news.slice(0, 3), summary: "查看更新详情" };
 
     if (self.uin > 0) {
@@ -646,9 +651,10 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
       };
     });
 
+    const releaseAt = store.getState("release_at:" + version.tag, null);
     const self = await resolveSelf();
     const nodes = buildFileNodes({
-      publishedAt: digest.generatedAt ?? null,
+      publishedAt: releaseAt ?? digest.generatedAt ?? null,
       files: uploaded,
       senderName: self.nickname,
       senderUin: self.uin,

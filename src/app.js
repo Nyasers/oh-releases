@@ -1431,7 +1431,10 @@ export default defineApp(async (sdk) => {
           total: page.total,
           limit: page.limit,
           offset: page.offset,
-          items: page.items,
+          items: page.items.map((item) => ({
+            ...item,
+            releaseAt: store.getState("release_at:" + item.tag, null),
+          })),
         });
       }),
     );
@@ -1480,6 +1483,8 @@ export default defineApp(async (sdk) => {
           fetchedAt: version.fetchedAt,
           version: typeof digest.version === "string" ? digest.version : null,
           generatedAt: typeof digest.generatedAt === "string" ? digest.generatedAt : null,
+          // GitHub Release 的时间（atom updated）：与 digest 生成时间不同，才是真正的发布时间。
+          releaseAt: store.getState("release_at:" + tag, null),
           noUserFacingChanges:
             typeof digest.noUserFacingChanges === "boolean" ? digest.noUserFacingChanges : null,
           summary: digest.summary ?? null,

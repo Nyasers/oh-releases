@@ -600,6 +600,8 @@ async function main() {
         items: VERSION.items,
       }),
     });
+    // GitHub Release 时间（poll 时从 atom 记下）：与 digest 生成时间不同。
+    store.setState("release_at:v1.2.3", "2026-11-07T09:15:00.000Z");
     const sdk = makeSdk();
     const pusher = createGroupPusher({
       sdk,
@@ -611,7 +613,7 @@ async function main() {
     const forward = sdk.calls.find((call) => call.payload.action === "qq.send_group_forward_msg");
     const first = forward?.payload?.params?.messages?.[0]?.data?.content?.[0]?.data?.text ?? "";
     check("开头是这一版的摘要", first === "修了三处崩溃，换了新图标。", first);
-    const expected = Math.floor(Date.parse("2026-11-07T08:44:00.000Z") / 1000);
+    const expected = Math.floor(Date.parse("2026-11-07T09:15:00.000Z") / 1000);
     const nodes = forward?.payload?.params?.messages ?? [];
     check(
       "节点时间用这一版的发布时间",
@@ -621,8 +623,9 @@ async function main() {
     const preview = forward?.payload?.params?.preview ?? {};
     check("卡片标题是版本号", preview.source === "HanaAgent 1.2.3", preview.source);
     check(
-      "摘要卡正面写条数与日期",
-      JSON.stringify(preview.news) === JSON.stringify(["自 v1.2.2 起 3 项更新", "发布于 2026-11-07 16:44"]),
+      "摘要卡正面写条数与两行时间",
+      JSON.stringify(preview.news) ===
+        JSON.stringify(["自 v1.2.2 起 3 项更新", "更新于 2026-11-07 16:44", "发布于 2026-11-07 17:15"]),
       JSON.stringify(preview.news),
     );
     const filesPreview = filesCardOf(sdk)?.payload?.params?.preview ?? {};

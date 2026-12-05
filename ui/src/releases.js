@@ -375,7 +375,8 @@ function VersionHeader({ item, detail, isFresh }) {
       if (Number.isFinite(n) && n > 0) parts.push((KIND_LABEL[key] ?? key) + " " + n);
     }
   }
-  const published = formatIso(detail?.generatedAt ?? item?.generatedAt ?? null);
+  const generated = formatIso(detail?.generatedAt ?? item?.generatedAt ?? null);
+  const released = formatIso(detail?.releaseAt ?? item?.releaseAt ?? null);
 
   // digest 里的 version 与 tag 是同一件事的两种写法（"1.1.7-beta" 与 "v1.1.7-beta"）。
   // 只有两者确实不同时才单独列出来，否则标题下面会重复一遍版本号。
@@ -395,7 +396,8 @@ function VersionHeader({ item, detail, isFresh }) {
       "div",
       { className: "or-version__sub" },
       distinctVersion ? h("span", null, "版本 " + distinctVersion) : null,
-      published ? h("span", null, "发布于 " + published) : null,
+      generated ? h("span", null, "更新于 " + generated) : null,
+      released ? h("span", null, "发布于 " + released) : null,
       parts.length ? h("span", { className: "hs-badge" }, parts.join(" · ")) : null,
       item.previousTag ? h("span", null, "上一版 " + item.previousTag) : null,
     ),

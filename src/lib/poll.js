@@ -227,6 +227,11 @@ export async function pollOnce({ store, client, now = Date.now() }) {
   for (const entry of fresh) {
     const ingested = await ingestVersion({ store, client, tag: entry.tag, now });
     if (ingested.ok) {
+      // 记下 GitHub Release 的时间（atom 的 updated，等于 published_at）。它与 digest
+      // 的 generatedAt 不一样：后者是生成摘要的时间，前者才是发布时间。
+      if (typeof entry.updated === "string" && entry.updated) {
+        store.setState("release_at:" + entry.tag, entry.updated);
+      }
       newVersions.push({
         tag: ingested.tag,
         previousTag: ingested.previousTag,
