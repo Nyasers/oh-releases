@@ -168,11 +168,23 @@ export function buildReleaseNodes({
   const tagText = typeof tag === "string" ? tag.trim() : "";
   if (tagText) push("完整更新日志：\n" + releaseUrl(tagText));
 
-  // ---- 最后一节：Assets。只列真实传上去的那几份，每份一个节点，一行按 SHA256SUMS.txt 的写法：
-  // hash 在前、文件名在后，两个空格分隔，能直接与群文件里的校验单对照。
+  // ---- 最后一节：Assets。只列真实传上去的那几份。
+  // 有 file_id 与 md5 的，节点里放文件本体（合并转发里就是可点开下载的文件条目），
+  // 正文留一行 SHA256SUMS 当退路与校验；缺这两样的退回纯文字。
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
   for (const file of uploaded) {
-    push(file.sha256 ? String(file.sha256) + "  " + file.name : file.name);
+    const line = file.sha256 ? String(file.sha256) + "  " + file.name : file.name;
+    if (file.file_id && file.md5) {
+      nodes.push({
+        name,
+        uin,
+        ...at,
+        text: clampText(line, NODE_TEXT_MAX),
+        segments: [{ type: "file", data: { file_id: file.file_id, name: file.name, size: Number(file.size) || 0, md5: file.md5 } }],
+      });
+      continue;
+    }
+    push(line);
   }
 
   return nodes;
@@ -438,6 +450,8 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
       const job = await pollUntilTerminal({ jobId: started.jobId, tag, name, groupId: group.id });
       if (job.state === "done") {
         const fileId = job.result && typeof job.result.file_id === "string" ? job.result.file_id : null;
+        const md5 = job.result && typeof job.result.md5 === "string" ? job.result.md5 : null;
+        const fileSize = job.result && Number.isFinite(Number(job.result.file_size)) ? Number(job.result.file_size) : null;
         record({
           tag,
           name,
@@ -453,7 +467,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
         });
         progressEvent(tag, name, "done", { fileId });
         remoteCache = null;
-        return { ok: true, tag, name, fileId, source, existed: job.result?.existed === true, wasPresent };
+        return { ok: true, tag, name, fileId, md5, fileSize, source, existed: job.result?.existed === true, wasPresent };
       }
       const message =
         job.error ??
@@ -494,12 +508,13 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
   /**
    * 在群里讲一遍新版。
    *
-   * 一条合并转发，节点里全是纯文本：标题与摘要、各类变更、最后是 Assets 清单
-   * （只列真传上去的那几份，带 sha256）。作者就是机器人自己，不去编造昵称。
+   * 一条合并转发：标题与摘要、各类变更、最后是 Assets（只列真传上去的那几份）。
+   * 传得上的文件放文件本体，合并转发里就是可点开下载的条目；带不上 file_id/md5 的退回纯文字。
+   * 作者就是机器人自己，不去编造昵称。
    *
    * 拿不到自己的 uin、或转发被拒时退成普通消息，不让这一轮悄无声息。
    */
-  async function announce({ version, group, files }) {
+  async function announce({ version, group, files, meta }) {
     const detail = store.getVersion(version.tag);
     const digest = detail?.digest ?? {};
     const assets = Array.isArray(detail?.assets) && detail.assets.length > 0 ? detail.assets : version.assets ?? [];
@@ -517,10 +532,13 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     const present = remote ? pool.filter((name) => remote.has(name)) : wanted;
     const uploaded = present.map((name) => {
       const asset = byName.get(name) ?? {};
+      const info = (meta && typeof meta.get === "function" ? meta.get(name) : null) ?? {};
       return {
         name,
-        size: Number.isFinite(asset.size) ? asset.size : null,
+        size: Number.isFinite(info.size) ? info.size : Number.isFinite(asset.size) ? asset.size : null,
         sha256: typeof asset.sha256 === "string" ? asset.sha256 : null,
+        file_id: typeof info.file_id === "string" ? info.file_id : null,
+        md5: typeof info.md5 === "string" ? info.md5 : null,
       };
     });
 
@@ -649,10 +667,17 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     const ready = complete === true || (complete === null && uploaded.length > 0);
     if (ready && group.announce !== false && (!alreadyAnnounced || force)) {
       // force 只在这里生效：手动发一版时即便发过卡也再发一张，但文件一份不重传。
+      const meta = new Map();
+      for (const item of results) {
+        if (item && item.ok && item.name && item.fileId) {
+          meta.set(item.name, { file_id: item.fileId, md5: item.md5 ?? null, size: item.fileSize ?? null });
+        }
+      }
       announced = await announce({
         version,
         group,
         files: complete === true ? names : uploaded.map((item) => item.name),
+        meta,
       });
       if (announced && announced.ok) store.setState(announcedKey, "1");
       if (announced && announced.ok === false) warn("发版通知没发出去：" + (announced.message ?? ""));

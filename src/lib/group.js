@@ -352,7 +352,10 @@ export async function sendGroupForward(sdk, groupId, nodes, preview) {
       uin: Number(node.uin),
       // 节点时间（unix 秒）：给了就按它显示，不给由协议端用当前时间。
       ...(Number.isFinite(node.time) && node.time > 0 ? { time: node.time } : {}),
-      content: [{ type: "text", data: { text: String(node.text ?? "") } }],
+      content:
+        Array.isArray(node.segments) && node.segments.length
+          ? node.segments
+          : [{ type: "text", data: { text: String(node.text ?? "") } }],
     },
   }));
   const params = { group_id: Number(groupId), messages };

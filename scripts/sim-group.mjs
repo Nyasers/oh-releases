@@ -54,6 +54,7 @@ function makeSdk({
   failMessageAt = 0,
   failForward = false,
   filesByFolder = {},
+  withMd5 = false,
 } = {}) {
   const calls = [];
   const counters = new Map();
@@ -146,7 +147,16 @@ function makeSdk({
               state,
               sent: state === "done" ? 1000 : 400,
               total: 1000,
-              ...(state === "done" ? { result: { file_id: "FILE-" + jobId, file_name: "test.exe", existed: false } } : {}),
+              ...(state === "done"
+                ? {
+                    result: {
+                      file_id: "FILE-" + jobId,
+                      file_name: "test.exe",
+                      existed: false,
+                      ...(withMd5 ? { md5: "d41d8cd98f00b204e9800998ecf8427e" } : {}),
+                    },
+                  }
+                : {}),
               ...(state === "failed" ? { error: "群文件上传被拒" } : {}),
             },
           };
@@ -740,6 +750,37 @@ async function main() {
     check("文件照常传上去", out.uploaded.length === 1, JSON.stringify(out));
     check("没有发转发", !sdk.calls.some((call) => call.payload.action === "qq.send_group_forward_msg"));
     check("也没有退成普通消息", !sdk.calls.some((call) => call.payload.action === "send_message"));
+  });
+
+  await scenario("15. 传得上的文件在合并转发里变成文件条目", async ({ store }) => {
+    const sdk = makeSdk({ withMd5: true });
+    const pusher = createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    });
+    const out = await pusher.pushVersion(VERSION, { source: "auto" });
+    check("整体成功", out.ok === true, JSON.stringify(out.failed));
+    const forward = sdk.calls.find((call) => call.payload.action === "qq.send_group_forward_msg");
+    check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
+    const nodes = forward?.payload?.params?.messages ?? [];
+    const fileNodes = nodes.filter((node) => node.data.content?.[0]?.type === "file");
+    check("两份文件都成了文件条目", fileNodes.length === 2, JSON.stringify(nodes.map((node) => node.data.content?.[0]?.type)));
+    const byName = Object.fromEntries(fileNodes.map((node) => [node.data.content[0].data.name, node.data.content[0].data]));
+    check(
+      "文件名对上",
+      Boolean(byName["HanaAgent-Setup-1.2.3.exe"]) && Boolean(byName["HanaAgent-1.2.3-macOS-arm64.zip"]),
+      JSON.stringify(Object.keys(byName)),
+    );
+    const exe = byName["HanaAgent-Setup-1.2.3.exe"] ?? {};
+    check("file_id 来自上传结果", typeof exe.file_id === "string" && exe.file_id.startsWith("FILE-"), String(exe.file_id));
+    check("md5 来自上传结果", exe.md5 === "d41d8cd98f00b204e9800998ecf8427e", String(exe.md5));
+    check("size 来自资产", exe.size === 598 * 1024 * 1024, String(exe.size));
+    const texts = nodes
+      .filter((node) => node.data.content?.[0]?.type === "text")
+      .map((node) => node.data.content[0].data.text);
+    check("摘要与变更仍是文本节点", texts[0] === "修了三处崩溃，换了新图标。", JSON.stringify(texts.slice(0, 2)));
   });
 
   console.log("");
