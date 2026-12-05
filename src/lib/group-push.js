@@ -363,7 +363,20 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     // 重装弄乱，而群文件是实打实的。问不到时才退回信记账。
     const wasPresent = await remoteHas(group, name);
     if (!force && (wasPresent === true || (wasPresent === null && sameGroupDone))) {
-      return { ok: true, skipped: "already-uploaded", tag, name, fileId: existing?.fileId ?? null, wasPresent: true };
+      // 幂等：群里已经有这份，就把它的 file_id / md5 / size 一并带回去，
+      // 让跳过的那份也能进文件段，而不是退回纯文字。
+      const names = wasPresent === true ? await remoteNames(group) : null;
+      const info = names ? names.get(name) : null;
+      return {
+        ok: true,
+        skipped: "already-uploaded",
+        tag,
+        name,
+        fileId: info?.fileId ?? existing?.fileId ?? null,
+        md5: info?.md5 ?? null,
+        fileSize: info?.size ?? null,
+        wasPresent: true,
+      };
     }
 
     const attempts = (existing && String(existing.groupId) === String(group.id) ? existing.attempts : 0) + 1;
@@ -533,12 +546,21 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     const uploaded = present.map((name) => {
       const asset = byName.get(name) ?? {};
       const info = (meta && typeof meta.get === "function" ? meta.get(name) : null) ?? {};
+      // 群文件列表兜底：这份是这一轮跳过（早就在群里）的，meta 里缺 file_id/md5，
+      // 就地从列表取，保证跳过的那份也能当文件段发出去，而不是退回纯文字。
+      const listed = remote ? remote.get(name) : null;
       return {
         name,
-        size: Number.isFinite(info.size) ? info.size : Number.isFinite(asset.size) ? asset.size : null,
+        size: Number.isFinite(info.size)
+          ? info.size
+          : Number.isFinite(asset.size)
+            ? asset.size
+            : Number.isFinite(listed?.size)
+              ? listed.size
+              : null,
         sha256: typeof asset.sha256 === "string" ? asset.sha256 : null,
-        file_id: typeof info.file_id === "string" ? info.file_id : null,
-        md5: typeof info.md5 === "string" ? info.md5 : null,
+        file_id: typeof info.file_id === "string" ? info.file_id : typeof listed?.fileId === "string" ? listed.fileId : null,
+        md5: typeof info.md5 === "string" ? info.md5 : typeof listed?.md5 === "string" ? listed.md5 : null,
       };
     });
 

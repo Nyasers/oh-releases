@@ -251,6 +251,9 @@ export async function uploadJob(sdk, jobId) {
  * 库里的 done 只是一份本地记账，群里可以被人删干净。真要判断“要不要再传”，
  * 只能看群文件本身。folderId 为 null 时列根目录。
  *
+ * 返回 name → { fileId, md5, size } 的 Map（不是 Set）：跳过（秒传）时要用它把
+ * 文件段补齐，所以除了“在不在”，还得带上每份文件的 md5 与大小。
+ *
  * 拿不到时返回 null，调用方据此决定是“信记账”还是“当作不存在”。
  */
 export async function listGroupFiles(sdk, groupId, folderId) {
@@ -260,12 +263,16 @@ export async function listGroupFiles(sdk, groupId, folderId) {
   const listing = await callAction(sdk, action, params, 20000);
   if (!listing.ok) return null;
   const files = Array.isArray(listing.data?.files) ? listing.data.files : [];
-  const names = new Set();
+  const map = new Map();
   for (const item of files) {
-    const name = String(item?.file_name ?? item?.name ?? "").trim();
-    if (name) names.add(name);
+    const name = String(item?.name ?? item?.file_name ?? "").trim();
+    if (!name) continue;
+    const fileId = typeof item?.fileId === "string" ? item.fileId : typeof item?.file_id === "string" ? item.file_id : null;
+    const md5 = typeof item?.md5 === "string" ? item.md5 : null;
+    const size = Number.isFinite(Number(item?.size)) ? Number(item.size) : null;
+    map.set(name, { fileId, md5, size });
   }
-  return names;
+  return map;
 }
 
 /**

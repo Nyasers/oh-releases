@@ -19,12 +19,16 @@
  *
  * 用法：node scripts/sim-group.mjs
  */
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createGroupPusher, sweepStaleUploads } from "../src/lib/group-push.js";
 import { defaultSettings } from "../src/lib/settings.js";
 import { openStore } from "../src/lib/store.js";
+
+/** 群文件列表里给每份文件造一个确定的 md5，用来测“跳过也从列表补 md5”。 */
+const md5Of = (name) => createHash("md5").update(String(name)).digest("hex");
 
 const results = [];
 function check(name, condition, detail) {
@@ -55,6 +59,7 @@ function makeSdk({
   failForward = false,
   filesByFolder = {},
   withMd5 = false,
+  listMd5 = false,
 } = {}) {
   const calls = [];
   const counters = new Map();
@@ -71,7 +76,17 @@ function makeSdk({
     for (const name of names) filesOf(folder).add(name);
   }
   const jobTarget = new Map();
-  const listOf = (folder) => ({ status: "ok", retcode: 0, data: { files: [...filesOf(folder)].map((file_name) => ({ file_name })) } });
+  const listOf = (folder) => ({
+    status: "ok",
+    retcode: 0,
+    data: {
+      files: [...filesOf(folder)].map((name) =>
+        listMd5
+          ? { name, file_id: "LIST-" + name, md5: md5Of(name), size: 123 }
+          : { name },
+      ),
+    },
+  });
   const api = {
     calls,
     bus: {
@@ -781,6 +796,28 @@ async function main() {
       .filter((node) => node.data.content?.[0]?.type === "text")
       .map((node) => node.data.content[0].data.text);
     check("摘要与变更仍是文本节点", texts[0] === "修了三处崩溃，换了新图标。", JSON.stringify(texts.slice(0, 2)));
+  });
+
+  await scenario("16. 跳过（秒传）的文件也从列表补 md5，仍进文件段", async ({ store }) => {
+    const EXE = "HanaAgent-Setup-1.2.3.exe";
+    const ZIP = "HanaAgent-1.2.3-macOS-arm64.zip";
+    const sdk = makeSdk({ filesByFolder: { "": [EXE, ZIP] }, listMd5: true });
+    const out = await createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    }).pushVersion({ ...VERSION, tag: "v9.9.8" }, { source: "auto" });
+    check("两份都跳过", out.uploaded.length === 0 && out.results.every((i) => i.skipped === "already-uploaded"), JSON.stringify(out.results));
+    check("跳过的也带 md5", out.results.every((i) => typeof i.md5 === "string" && i.md5.length === 32), JSON.stringify(out.results.map((i) => i.md5)));
+    const forward = sdk.calls.find((c) => c.payload.action === "qq.send_group_forward_msg");
+    check("发了一条合并转发", Boolean(forward), "没有 send_group_forward_msg");
+    const nodes = forward?.payload?.params?.messages ?? [];
+    const fileNodes = nodes.filter((n) => n.data.content?.[0]?.type === "file");
+    check("跳过的两份仍是文件条目", fileNodes.length === 2, JSON.stringify(nodes.map((n) => n.data.content?.[0]?.type)));
+    const byName = Object.fromEntries(fileNodes.map((n) => [n.data.content[0].data.name, n.data.content[0].data]));
+    check("md5 来自群文件列表", byName[EXE]?.md5 === md5Of(EXE), String(byName[EXE]?.md5));
+    check("file_id 来自群文件列表", byName[EXE]?.file_id === "LIST-" + EXE, String(byName[EXE]?.file_id));
   });
 
   console.log("");
