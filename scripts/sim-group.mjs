@@ -344,7 +344,7 @@ async function main() {
     check("摘要卡写条数", JSON.stringify(preview.news) === JSON.stringify(["共 3 项更新"]), JSON.stringify(preview.news));
     check(
       "文件卡摘要列文件名与大小",
-      JSON.stringify(filesPreview.news) === JSON.stringify(["Setup-1.2.3.exe (598.0 MB)", "1.2.3-macOS-arm64.zip (537.0 MB)"]),
+      JSON.stringify(filesPreview.news) === JSON.stringify(["Setup-1.2.3.exe (598.0 MB)", "macOS-arm64.zip (537.0 MB)"]),
       JSON.stringify(filesPreview.news),
     );
     check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
@@ -848,6 +848,32 @@ async function main() {
     const byName = Object.fromEntries(fileNodes.map((n) => [n.data.content[0].data.name, n.data.content[0].data]));
     check("md5 来自群文件列表", byName[EXE]?.md5 === md5Of(EXE), String(byName[EXE]?.md5));
     check("file_id 来自群文件列表", byName[EXE]?.file_id === "LIST-" + EXE, String(byName[EXE]?.file_id));
+  });
+
+  await scenario("17. 单个文件也用类型名（按版本切，不靠公共前缀）", async ({ store }) => {
+    const NAME = "HanaAgent-1.6.20-beta-Linux-amd64.deb";
+    const sdk = makeSdk();
+    await createGroupPusher({
+      sdk,
+      store,
+      getSettings: () => settingsWithGroup({ suffixes: ["deb"] }),
+      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+    }).pushVersion(
+      {
+        tag: "v1.6.20-beta",
+        version: "1.6.20-beta",
+        summary: { zh: "x" },
+        assets: [{ name: NAME, size: 372845704, sha256: "a".repeat(64) }],
+      },
+      { source: "manual", force: true },
+    );
+    const preview = filesCardOf(sdk)?.payload?.params?.preview ?? {};
+    check(
+      "单个文件摘要用类型名",
+      JSON.stringify(preview.news) === JSON.stringify(["Linux-amd64.deb (355.6 MB)"]),
+      JSON.stringify(preview.news),
+    );
+    check("底部写文件数", preview.summary === "查看 1 个文件", String(preview.summary));
   });
 
   console.log("");

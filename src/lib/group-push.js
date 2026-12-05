@@ -118,6 +118,22 @@ function formatBytes(bytes) {
   return (unit === 0 ? Math.round(value).toString() : value.toFixed(1)) + " " + units[unit];
 }
 
+/**
+ * 从文件名里切出「类型名」：去掉产品名与版本号，只留平台、架构与扩展名。
+ *
+ * HanaAgent-1.6.20-beta-Linux-amd64.deb → Linux-amd64.deb
+ * 按版本号切，单个文件也能用，不依赖同类文件的公共前缀。切不出来返回 null。
+ */
+function typeNameOf(name, version) {
+  const full = String(name ?? "");
+  const v = String(version ?? "").trim().replace(/^v/i, "");
+  if (!v) return null;
+  const idx = full.toLowerCase().indexOf(v.toLowerCase());
+  if (idx < 0) return null;
+  const rest = full.slice(idx + v.length).replace(/^[-_.]+/, "");
+  return rest.length >= 4 && !rest.startsWith(".") ? rest : null;
+}
+
 /** ISO 时间 → unix 秒。合并转发的节点时间要的是秒，不是毫秒。 */
 /** 上一版的 tag：版本记录里没有就退回 digest 里那份。 */
 function previousTagOf(version, detail) {
@@ -690,19 +706,23 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     if (!nodes.length) return null;
 
     const label = typeof version.version === "string" ? version.version : version.tag;
-    // 文件卡摘要：一行一个文件，去掉所有文件共有的前缀，后面跟 (大小)。
+    // 文件卡摘要：一行一个文件，按版本号切出类型名（单个文件也行），后面跟 (大小)。
     const names = uploaded.map((file) => file.name);
     const prefix = commonPrefix(names);
     const previewNews = uploaded.map((file, index) => {
-      const rest = names[index].slice(prefix.length);
-      const short = rest.length >= 4 ? rest : names[index];
+      const type = typeNameOf(names[index], label);
+      let short = type;
+      if (!short) {
+        const rest = names[index].slice(prefix.length);
+        short = rest.length >= 4 && !rest.startsWith(".") ? rest : names[index];
+      }
       const size = formatBytes(file.size);
       return size ? short + " (" + size + ")" : short;
     });
     const preview = {
       source: "HanaAgent " + label,
       news: previewNews,
-      summary: "点开下载",
+      summary: "查看 " + uploaded.length + " 个文件",
     };
 
     if (self.uin > 0) {
