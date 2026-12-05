@@ -90,6 +90,34 @@ export function formatPublished(iso) {
   );
 }
 
+/** 一组文件名的最长公共前缀。 */
+function commonPrefix(names) {
+  const list = Array.isArray(names) ? names.filter((n) => typeof n === "string" && n) : [];
+  if (list.length === 0) return "";
+  let prefix = list[0];
+  for (const name of list) {
+    let i = 0;
+    while (i < prefix.length && i < name.length && prefix[i] === name[i]) i += 1;
+    prefix = prefix.slice(0, i);
+    if (!prefix) break;
+  }
+  return prefix;
+}
+
+/** 字节数 → “390.5 MB”。0 或非法值返回 null。 */
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = n;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return (unit === 0 ? Math.round(value).toString() : value.toFixed(1)) + " " + units[unit];
+}
+
 /** ISO 时间 → unix 秒。合并转发的节点时间要的是秒，不是毫秒。 */
 /** 上一版的 tag：版本记录里没有就退回 digest 里那份。 */
 function previousTagOf(version, detail) {
@@ -662,9 +690,18 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, is
     if (!nodes.length) return null;
 
     const label = typeof version.version === "string" ? version.version : version.tag;
+    // 文件卡摘要：一行一个文件，去掉所有文件共有的前缀，后面跟 (大小)。
+    const names = uploaded.map((file) => file.name);
+    const prefix = commonPrefix(names);
+    const previewNews = uploaded.map((file, index) => {
+      const rest = names[index].slice(prefix.length);
+      const short = rest.length >= 4 ? rest : names[index];
+      const size = formatBytes(file.size);
+      return size ? short + " (" + size + ")" : short;
+    });
     const preview = {
       source: "HanaAgent " + label,
-      news: uploaded.length > 0 ? ["群文件已上传 " + uploaded.length + " 个文件"] : [],
+      news: previewNews,
       summary: "点开下载",
     };
 

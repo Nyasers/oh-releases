@@ -342,7 +342,11 @@ async function main() {
     const filesPreview = filesCard?.payload?.params?.preview ?? {};
     check("卡片标题是版本号", preview.source === "HanaAgent 1.2.3", JSON.stringify(preview));
     check("摘要卡写条数", JSON.stringify(preview.news) === JSON.stringify(["共 3 项更新"]), JSON.stringify(preview.news));
-    check("文件卡写文件数", JSON.stringify(filesPreview.news) === JSON.stringify(["群文件已上传 2 个文件"]), JSON.stringify(filesPreview.news));
+    check(
+      "文件卡摘要列文件名与大小",
+      JSON.stringify(filesPreview.news) === JSON.stringify(["Setup-1.2.3.exe (598.0 MB)", "1.2.3-macOS-arm64.zip (537.0 MB)"]),
+      JSON.stringify(filesPreview.news),
+    );
     check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
     const nodes = forward?.payload?.params?.messages ?? [];
     const texts = nodes.map((node) => node.data.content[0].data.text);
@@ -629,7 +633,7 @@ async function main() {
       JSON.stringify(preview.news),
     );
     const filesPreview = filesCardOf(sdk)?.payload?.params?.preview ?? {};
-    check("文件卡写文件数", JSON.stringify(filesPreview.news) === JSON.stringify(["群文件已上传 1 个文件"]), JSON.stringify(filesPreview.news));
+    check("文件卡摘要列文件名", JSON.stringify(filesPreview.news) === JSON.stringify(["HanaAgent-Setup-1.2.3.exe (598.0 MB)"]), JSON.stringify(filesPreview.news));
     check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
     check(
       "正文第一条不再重复日期",
