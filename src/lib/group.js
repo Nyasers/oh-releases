@@ -293,13 +293,16 @@ export async function uploadJob(sdk, jobId) {
     return { ok: false, code: "JOB_QUERY_FAILED", message: job.error ?? "查上传进度失败" };
   }
   if (job.state === "running") {
-    // 上传是同步调用，没有字节进度，只能报“在传”与它的文件大小
+    // 进度由协议端从内部日志里捞出来：有就报真百分比，没有就只说在传与大小
+    const total = Number(job.total ?? job.size ?? 0) || 0;
+    const percent = typeof job.percent === "number" ? job.percent : null;
     return {
       ok: true,
       state: "running",
       terminal: false,
-      sent: 0,
-      total: job.size ?? null,
+      percent,
+      sent: percent !== null && total > 0 ? Math.round((total * percent) / 100) : 0,
+      total: total || null,
       startedAt: job.startedAt ?? null,
       result: null,
       error: null,

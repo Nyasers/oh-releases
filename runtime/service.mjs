@@ -311,7 +311,20 @@ const server = http.createServer(async (req, res) => {
       if (!target || !api) return json(res, 400, { ok: false, error: "url_and_api_required" });
       const id = `m${(++milkySeq).toString(36)}${Date.now().toString(36)}`;
       const size = Number(body?.size) || 0;
-      const job = { id, state: "running", status: 0, body: "", error: null, startedAt: Date.now(), size };
+      const params = body?.params ?? {};
+      const job = {
+        id,
+        state: "running",
+        status: 0,
+        body: "",
+        error: null,
+        startedAt: Date.now(),
+        size,
+        // 内部用：查上传进度时要打回同一个端点
+        upstream: target,
+        upstreamToken: token,
+        fileName: String(params.file_name ?? ""),
+      };
       milkyJobs.set(id, job);
       void (async () => {
         try {
@@ -346,7 +359,31 @@ const server = http.createServer(async (req, res) => {
         milkyJobs.delete(id);
         return json(res, 200, { ok: false, error: "job_unknown" });
       }
-      return json(res, 200, { ok: true, ...job });
+      const { upstream, upstreamToken, fileName, ...visible } = job;
+      // 上传时顺带问一次真进度：协议端把它从内部日志里捞出来放在 get_upload_progress
+      if (job.state === "running" && upstream) {
+        try {
+          const probe = await fetch(`${upstream}/api/get_upload_progress`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(upstreamToken ? { authorization: `Bearer ${upstreamToken}` } : {}),
+            },
+            body: "{}",
+            signal: AbortSignal.timeout(4000),
+          });
+          const data = await probe.json().catch(() => null);
+          const progress = data?.data;
+          // 只在确实在传同一个文件时采用，別把上一个任务的百分比搬过来
+          if (progress?.active && (!fileName || progress.name === fileName)) {
+            visible.percent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
+            visible.total = Number(progress.total) || visible.size || 0;
+          }
+        } catch {
+          // 取不到进度不影响任务本身
+        }
+      }
+      return json(res, 200, { ok: true, ...visible });
     }
 
     if (route === "/status" && req.method === "GET") {
