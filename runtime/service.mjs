@@ -37,6 +37,15 @@ import { runTask } from "./downloader.mjs";
 const port = Number(process.argv[2]) || 46311;
 const readyMarker = process.argv[3] ?? "OH_RELEASES_READY";
 
+/**
+ * Milky 动作转发：长任务留在本进程跑，App 只拿 jobId 来问结果。
+ *
+ * 为什么不在请求里等完：App 侧的 runtime.fetch 只有 30 秒，而上传一份安装包
+ * 可能几分钟。先收下、后台跑、回头查，才能绕过那个上限。
+ */
+const milkyJobs = new Map();
+let milkySeq = 0;
+
 /** 总连接数的默认值与界。 */
 const DEFAULT_LIMIT = 8;
 const MAX_LIMIT = 1024;
@@ -290,33 +299,53 @@ const server = http.createServer(async (req, res) => {
   const key = url.searchParams.get("key") ?? "";
 
   try {
-    // ---- OneBot 12 转发 ----
+    // ---- Milky 动作转发 ----
     // App 进程建不了出站连接，协议端的动作调用就由这里代发。
     // 每次请求自带 url / token，不在进程里存状态：换了端口或重签凭证
     // 也不需要重启这个服务。
-    if (route === "/onebot/call" && req.method === "POST") {
+    if (route === "/milky/call" && req.method === "POST") {
       const body = await readJson(req);
-      const target = String(body?.url ?? "");
+      const target = String(body?.url ?? "").replace(/\/+$/, "");
       const token = String(body?.token ?? "");
-      if (!target) return json(res, 400, { ok: false, error: "url_required" });
-      const payload = JSON.stringify({ action: body?.action ?? "", params: body?.params ?? {}, echo: body?.echo ?? null });
-      try {
-        const upstream = await fetch(target, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...(token ? { authorization: `Bearer ${token}` } : {}),
-          },
-          body: payload,
-          signal: AbortSignal.timeout(Number(body?.timeoutMs) || 30000),
-        });
-        const text = await upstream.text();
-        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, status: upstream.status, body: text }));
-      } catch (error) {
-        json(res, 200, { ok: false, error: "upstream_failed", message: String(error?.message ?? error) });
+      const api = String(body?.api ?? "");
+      if (!target || !api) return json(res, 400, { ok: false, error: "url_and_api_required" });
+      const id = `m${(++milkySeq).toString(36)}${Date.now().toString(36)}`;
+      const job = { id, state: "running", status: 0, body: "", error: null, startedAt: Date.now() };
+      milkyJobs.set(id, job);
+      void (async () => {
+        try {
+          const upstream = await fetch(`${target}/api/${encodeURIComponent(api)}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(token ? { authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify(body?.params ?? {}),
+            signal: AbortSignal.timeout(Number(body?.timeoutMs) || 45 * 60 * 1000),
+          });
+          job.status = upstream.status;
+          job.body = await upstream.text();
+          job.state = "done";
+        } catch (error) {
+          job.state = "failed";
+          job.error = String(error?.message ?? error);
+        } finally {
+          job.finishedAt = Date.now();
+        }
+      })();
+      return json(res, 200, { ok: true, jobId: id });
+    }
+
+    if (route === "/milky/job" && req.method === "GET") {
+      const id = new URL(req.url, `http://127.0.0.1:${port}`).searchParams.get("id") ?? "";
+      const job = milkyJobs.get(id);
+      if (!job) return json(res, 200, { ok: false, error: "job_unknown" });
+      // 已经完成的留十分钟：够 App 收尾，又不会把内存占着
+      if (job.state !== "running" && Date.now() - (job.finishedAt ?? 0) > 10 * 60 * 1000) {
+        milkyJobs.delete(id);
+        return json(res, 200, { ok: false, error: "job_unknown" });
       }
-      return;
+      return json(res, 200, { ok: true, ...job });
     }
 
     if (route === "/status" && req.method === "GET") {

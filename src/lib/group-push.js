@@ -229,18 +229,14 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin }) {
   const at = stamp ? { time: stamp } : {};
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
   for (const file of uploaded) {
-    const line = file.sha256 ? String(file.sha256) + "  " + file.name : file.name;
-    if (file.file_id && file.md5) {
-      nodes.push({
-        name,
-        uin,
-        ...at,
-        text: clampText(line, NODE_TEXT_MAX),
-        segments: [{ type: "file", data: { file_id: file.file_id, name: file.name, size: Number(file.size) || 0, md5: file.md5 } }],
-      });
-      continue;
-    }
-    nodes.push({ name, uin, ...at, text: clampText(line, NODE_TEXT_MAX) });
+    // Milky 的消息段里没有“文件”这一类：合并转发只能放文字，
+    // 所以每份文件一条文本，写明名字、大小与它已经在群文件里。
+    const size = formatBytes(file.size);
+    const lines = [file.name];
+    if (size) lines.push(size);
+    lines.push("已传到群文件");
+    if (file.sha256) lines.push("sha256 " + file.sha256);
+    nodes.push({ name, uin, ...at, text: clampText(lines.join("\n"), NODE_TEXT_MAX) });
   }
   // CHECKSUMS：把 SHA256SUMS 一并带上。文件条目负责下载，这一节负责核对。
   const sums = uploaded
@@ -568,8 +564,9 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       const job = await pollUntilTerminal({ jobId: started.jobId, tag, name, groupId: group.id });
       if (job.state === "done") {
         const fileId = job.result && typeof job.result.file_id === "string" ? job.result.file_id : null;
-        const md5 = job.result && typeof job.result.md5 === "string" ? job.result.md5 : null;
-        const fileSize = job.result && Number.isFinite(Number(job.result.file_size)) ? Number(job.result.file_size) : null;
+        // Milky 不返回 md5；大小用本地那份，省得列表里显示空
+        const md5 = null;
+        const fileSize = Number.isFinite(Number(local?.size)) ? Number(local.size) : null;
         record({
           tag,
           name,
