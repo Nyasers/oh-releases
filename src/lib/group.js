@@ -13,6 +13,7 @@
  * "没装 HanaOneBot"、"没授权"、"QQ 没登录"、"群里没权限" 这几种要分开说，
  * 页面上才好给对应的下一步。
  */
+import fs from "node:fs";
 import { milkyForward, milkyJob } from "./download-service.js";
 
 /** 只用来拿入口；真正的动作不走它。 */
@@ -236,6 +237,13 @@ export async function startUpload(sdk, { groupId, file, name, folder }) {
     parent_folder_id: folder ? String(folder) : "/",
   };
   if (name) params.file_name = name;
+  // 本地文件的大小：协议端不上报进度，界面靠这个与时间说清楚“正在传多大的一份”
+  let size = 0;
+  try {
+    size = fs.statSync(String(file)).size;
+  } catch {
+    size = 0;
+  }
   try {
     const { url, token } = await resolveEndpoint(sdk);
     // 不等完：上传可能要几分钟，先取得任务号，进度用 uploadJob 问
@@ -244,10 +252,11 @@ export async function startUpload(sdk, { groupId, file, name, folder }) {
       token,
       api: ACTIONS.uploadFile,
       params,
+      size,
       timeoutMs: 45 * 60 * 1000,
     });
     if (!started.jobId) return { ok: false, code: "NO_JOB_ID", message: "转发服务没有给出任务号" };
-    return { ok: true, jobId: started.jobId, state: "running", total: null, target: null };
+    return { ok: true, jobId: started.jobId, state: "running", total: size || null, target: null };
   } catch (error) {
     const message = error && typeof error.message === "string" ? error.message : String(error);
     const code = /timed? ?out|timeout/i.test(message) ? "REQUEST_TIMEOUT" : "SERVICE_UNAVAILABLE";
@@ -280,8 +289,17 @@ export async function uploadJob(sdk, jobId) {
     return { ok: false, code: "JOB_QUERY_FAILED", message: job.error ?? "查上传进度失败" };
   }
   if (job.state === "running") {
-    // 上传是同步调用，没有字节进度，只能报“在传”
-    return { ok: true, state: "running", terminal: false, sent: 0, total: null, result: null, error: null };
+    // 上传是同步调用，没有字节进度，只能报“在传”与它的文件大小
+    return {
+      ok: true,
+      state: "running",
+      terminal: false,
+      sent: 0,
+      total: job.size ?? null,
+      startedAt: job.startedAt ?? null,
+      result: null,
+      error: null,
+    };
   }
   if (job.state === "failed") {
     return { ok: true, state: "failed", terminal: true, sent: 0, total: null, result: null, error: job.error ?? "上传失败" };

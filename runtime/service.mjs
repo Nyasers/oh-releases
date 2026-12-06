@@ -310,7 +310,8 @@ const server = http.createServer(async (req, res) => {
       const api = String(body?.api ?? "");
       if (!target || !api) return json(res, 400, { ok: false, error: "url_and_api_required" });
       const id = `m${(++milkySeq).toString(36)}${Date.now().toString(36)}`;
-      const job = { id, state: "running", status: 0, body: "", error: null, startedAt: Date.now() };
+      const size = Number(body?.size) || 0;
+      const job = { id, state: "running", status: 0, body: "", error: null, startedAt: Date.now(), size };
       milkyJobs.set(id, job);
       void (async () => {
         try {

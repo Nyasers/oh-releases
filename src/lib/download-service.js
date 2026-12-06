@@ -323,11 +323,11 @@ export async function cancelDownload(sdk, dataDir, key) {
  * 只拿到 jobId：上传一份安装包要几分钟，而 runtime.fetch 的等待上限是 30 秒，
  * 所以真正的请求在服务进程里跑，结果回头用 milkyJob 问。
  */
-export async function milkyForward(sdk, dataDir, { url, token, api, params, timeoutMs }) {
+export async function milkyForward(sdk, dataDir, { url, token, api, params, timeoutMs, size }) {
   const { runtimeId } = await ensureService(sdk, dataDir);
   const response = await sdk.runtime.fetch(runtimeId, "/milky/call", {
     method: "POST",
-    body: JSON.stringify({ url, token, api, params, timeoutMs }),
+    body: JSON.stringify({ url, token, api, params, timeoutMs, size }),
     timeoutMs: 25000,
   });
   const envelope = await response.json();
@@ -354,6 +354,8 @@ export async function milkyJob(sdk, dataDir, jobId) {
     status: Number(job.status) || 0,
     body: String(job.body ?? ""),
     error: job.error ? String(job.error) : null,
+    size: Number(job.size) || null,
+    startedAt: Number(job.startedAt) || null,
   };
 }
 

@@ -379,7 +379,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
           total: job.total,
           updatedAt: Date.now(),
         });
-        progressEvent(tag, name, "uploading", { sent: job.sent, total: job.total });
+        progressEvent(tag, name, "uploading", { sent: job.sent, total: job.total, startedAt: job.startedAt ?? null });
       }
       if (TERMINAL.has(job.state)) return job;
       await sleep(POLL_INTERVAL_MS);
