@@ -192,16 +192,14 @@ function main() {
   const digest = createHash("sha256").update(bytes).digest("hex");
   writeFileSync(zipPath + ".sha256", digest + "\n");
 
-  // 包内必须带的东西：入口、清单、图标、主页与下载器。少一个就是装上也起不来。
+  // 包内必须带的东西：入口、清单、图标、主页与身体。少一个就是装上也起不来。
   const names = new Set(entries.map((e) => e.entry));
   const required = [
     "manifest.json",
     manifest.entry,
     manifest.icon,
     "LICENSE",
-    "runtime/downloader.mjs",
     "runtime/service.mjs",
-    "runtime/pool.mjs",
     "ui/releases.html",
     "ui/releases.bundle.js",
     "ui/releases.bundle.css",

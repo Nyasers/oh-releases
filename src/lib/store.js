@@ -81,6 +81,12 @@ CREATE TABLE IF NOT EXISTS state (
   key   TEXT PRIMARY KEY,
   value TEXT
 );
+CREATE TABLE IF NOT EXISTS events (
+  seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+  type    TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  at      INTEGER NOT NULL
+);
 `;
 
 const sha256 = (text) => createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
@@ -268,6 +274,14 @@ export function openStore(dataDir) {
     getGroupUpload: db.prepare("SELECT * FROM group_uploads WHERE tag = ? AND name = ?"),
     listGroupUploadsForTag: db.prepare("SELECT * FROM group_uploads WHERE tag = ? ORDER BY name"),
     listGroupUploads: db.prepare("SELECT * FROM group_uploads ORDER BY updated_at DESC LIMIT ?"),
+
+    appendEvent: db.prepare("INSERT INTO events (type, payload, at) VALUES (?, ?, ?)"),
+    listEvents: db.prepare("SELECT seq, type, payload, at FROM events ORDER BY seq LIMIT ?"),
+    trimEvents: db.prepare(
+      "DELETE FROM events WHERE seq <= (SELECT MAX(seq) FROM events) - ?",
+    ),
+    deleteEventsThrough: db.prepare("DELETE FROM events WHERE seq <= ?"),
+    minEventSeq: db.prepare("SELECT MIN(seq) AS n FROM events"),
   };
 
   /** 一个版本名下的全部行一起提交：版本体与附件不能一半在、一半不在。 */
@@ -578,6 +592,45 @@ export function openStore(dataDir) {
     listGroupUploads(limit = 50) {
       const safe = Math.max(1, Math.floor(Number(limit) || 50));
       return stmt.listGroupUploads.all(safe).map(mapGroupUpload);
+    },
+
+    /**
+     * 记一条对外事件。
+     *
+     * 事件要跨进程交付（身体写、壳读），所以落库而不是放内存：进程重启不该把
+     * 「新版本已入库」这件事悄悄吞掉。最多留最近 keep 条，再往前的自然丢掉。
+     */
+    appendEvent(type, payload, at = Date.now(), { keep = 200 } = {}) {
+      if (typeof type !== "string" || !type) throw new Error("appendEvent 需要 type");
+      let text;
+      try {
+        text = JSON.stringify(payload ?? null);
+      } catch {
+        text = "null";
+      }
+      const result = stmt.appendEvent.run(type, text, Number.isFinite(at) ? at : Date.now());
+      stmt.trimEvents.run(Math.max(1, Math.floor(Number(keep) || 200)));
+      return Number(result.lastInsertRowid) || null;
+    },
+
+    /**
+     * 取出并删掉待交付的事件（一次交付）。
+     *
+     * 读与删在同一个事务里：两条事件绝不会被读到两次。代价是「读了但没处理完」
+     * 会丢——这里的事件都是提醒类，丢一条比重复提醒更可接受。
+     */
+    drainEvents(limit = 200) {
+      const safe = Math.max(1, Math.floor(Number(limit) || 200));
+      const rows = stmt.listEvents.all(safe);
+      if (!rows.length) return [];
+      const last = rows[rows.length - 1].seq;
+      transaction(() => stmt.deleteEventsThrough.run(last));
+      return rows.map((row) => ({
+        seq: row.seq,
+        type: row.type,
+        payload: parseBody(row.payload),
+        at: row.at,
+      }));
     },
 
     /** 状态一律存 TEXT：布尔记 "0"/"1"，数字记十进制串。 */

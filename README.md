@@ -7,7 +7,7 @@
 - **订阅**：定时读 `releases.atom`（带 ETag，未变化时 304 零字节），按 tag 去重判断是否新版
 - **回填**：首次运行从 tags 分页往回抓历史版本，遇到没有 digest 的断口继续往前找接续点
 - **展示**：一张整页卡，顶部切“版本 / 设置”；版本视图左侧版本列表，正文区是变更条目，右侧是安装包 / 压缩包 / 清单三组资产
-- **下载**：常驻下载服务维护一个全局连接池，断点续传、分片并行、进度回传，下完按官方 sha256 校验；下载源是一份模板列表（官方 CDN 与 GitHub 固定，其余自加），竞速选快的
+- **下载**：身体的下载模块维护一个全局连接池，断点续传、分片并行、进度回传，下完按官方 sha256 校验；下载源是一份模板列表（官方 CDN 与 GitHub 固定，其余自加），竞速选快的
 - **下载页**：主页第三个视图，实时看总速度、连接占用、每个任务的进度；支持暂停、继续、取消，连接数按 2 的幂调节
 - **发到群**：新版本入库后，把勾过的安装包传到指定 QQ 群的文件里，再在群里发一句话。走 [HanaOneBot](../HanaOneBot) 的 `app:hanaonebot/call` 服务，装包本身由本 App 自己下（镜像、续传、sha256 校验都在这一条路上）
 - **未读提醒**：库里有没看过的版本时，卡片页按钮与页内“版本”标签各带一颗点；停在最新一版就算看过
@@ -17,25 +17,48 @@
 ```
 manifest.json          App 声明：权限、卡片
 assets/icon.svg        身份图标
-src/app.js             入口：路由、定时计划、通知、工具
-src/lib/store.js       node:sqlite 存储（WAL，data.db）
+src/app.js             壳：路由代理、定时计划、通知、卡片状态点、事件分发
+src/lib/body-client.js 壳到身体的通道（runtime.fetch / 端口 / 就绪 / 身份核对）
+src/lib/host-endpoint.js 壳侧问协议端入口（跨 App 服务）
+src/lib/host-schedule.js 壳侧定时计划（建 / 改间隔 / 体检 / 清残留）
+src/lib/chrome.js      卡片按钮上的未读点
+src/lib/store.js       node:sqlite 存储（WAL，data.db；唯一的写者）
 src/lib/upstream.js    GitHub 读取：atom、tags、expanded_assets
 src/lib/backfill.js    历史回填与断口接续
 src/lib/poll.js        轮询、附件抓取、通知文案
-src/lib/unread.js      未读计数、已读锚点、卡片状态点
+src/lib/unread.js      未读计数、已读锚点
 src/lib/settings.js    设置项定义、默认值与校验
-src/lib/download.js    下载任务编排，经下载服务落到 runtime/downloader.mjs
-src/lib/group.js       与 HanaOneBot 的跨 App 服务打交道（状态 / 群列表 / 上传 / 发消息）
+src/lib/download.js    下载源模板与地址拼装（纯函数）
+src/lib/jobs.js        回填与下载的任务账簿
+src/lib/group.js       与协议端打交道（状态 / 群列表 / 上传 / 发消息）
 src/lib/group-push.js  发群编排：本地拿文件 → 入队 → 轮询 → 群里说一声
-src/lib/download-service.js  与常驻下载服务的双向通信（runtime.fetch）
-runtime/service.mjs    常驻下载服务：任务表、连接池、状态回传
+runtime/service.mjs    身体入口：HTTP、就绪标记、信号收尾
+runtime/body.mjs       身体：库、轮询、下载编排、发群、对外事件
+runtime/downloads.mjs  下载会话与任务状态
+runtime/milky.mjs      协议端动作队列（长任务先收下、回头查）
 runtime/pool.mjs       进程级连接池（跨任务共享）
-runtime/downloader.mjs 下载器本体（跑在 local-machine 运行时里）
+runtime/downloader.mjs 下载器本体（单任务分片执行）
 ui/                    主页（版本 / 下载 / 设置三个视图）
 ui/assets/cover.svg    卡片封面
 scripts/               构建、打包、检查、模拟测试
 vendor/                App SDK 的 tgz（构建期依赖，故入库）
 ```
+
+## 壳与身体
+
+一个 App 两个进程。`bin/app.mjs` 是壳：只做宿主集成——路由代理、定时计划、通知、卡片状态点。`runtime/service.mjs` 是身体（跑在 local-machine 受管运行时里）：库、轮询与回填、下载编排、发群、协议端动作。
+
+三条理由：
+
+- 库只有一个写者。壳若也开一份 `data.db`，页面看到的与真在跑的就成了两套状态。
+- 壳的出站受 `network.allowedHosts` 约束，而镜像源是用户随手加的；身体不受这份约束。
+- 宿主资源（定时计划、通知、卡片 chrome）只有壳能碰，而身体每次 App 重载都会换进程。
+
+两边的通道：
+
+- 壳 → 身体：`ctx.runtime.fetch`，单次上限 30 秒。所以长活（下载、发群、回填）全在身体里跑，壳只取结果。
+- 身体 → 壳：App 任务。壳注册 handler `hanaonebot-endpoint`，身体用一次性计划（`runAt`）把它叫起来、从计划的 `lastResult` 取 `{url, token}`。实测 `tasks.create({handlerKey})` 只会造出一条永远 `running` 的任务，handler 一次都不会被叫。
+- 身体 → 壳（事件）：写进库里的 `events` 表，壳每两秒取一次，转成系统通知、卡片点与 `appEvents`。落库是为了跨重启不丢——身体重载时“新版本已入库”不该悄悄消失。
 
 ## 开发
 

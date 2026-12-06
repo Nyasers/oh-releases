@@ -5,16 +5,59 @@
  * 服务 `app:hanaonebot/call` 只用来问一次入口（`method: "endpoint"`），
  * 不再经它搬动作。
  *
- * 为什么要经 runtime：App 进程建不了出站连接，转发由常驻下载服务里的
- * `/milky/call` 代发。上传这类长任务不能等（runtime.fetch 只有 30 秒），
- * 那边先收下返回 jobId，这里按 jobId 问结果。
+ * 为什么动作要经身体：协议端动作是出站请求，而 App 主进程（壳）的出站受宿主
+ * 白名单约束；「身体」跑在 local-machine 里，能直接连协议端。上传这类长任务不能
+ * 同步等（壳到身体那一跳只有 30 秒），所以那边先收下、返回 jobId，这里按 jobId
+ * 问结果。
  *
  * 失败一律翻成 `{ ok:false, code, message }`，不把异常抛给上层：
  * "没装 HanaOneBot"、"没授权"、"QQ 没登录"、"群里没权限" 这几种要分开说，
  * 页面上才好给对应的下一步。
  */
 import fs from "node:fs";
-import { milkyForward, milkyJob } from "./download-service.js";
+
+/**
+ * 协议端动作的出口。
+ *
+ * 动作本身由「身体」进程代发：它跑在 local-machine 里，建得了出站连接，也没有
+ * 30 秒上限。这里只按 sdk.runtime.fetch 的形状把请求交出去并拿回任务号。
+ */
+async function forwardMilky(sdk, { url, token, api, params, timeoutMs, size }) {
+  const response = await sdk.runtime.fetch("self", "/milky/call", {
+    method: "POST",
+    body: JSON.stringify({ url, token, api, params, timeoutMs, size }),
+    timeoutMs: 25000,
+  });
+  const envelope = await response.json();
+  if (!envelope?.ok) {
+    throw new Error(String(envelope?.message ?? envelope?.error ?? "转发失败"));
+  }
+  return { jobId: String(envelope.jobId ?? "") };
+}
+
+/** 问一次转发任务：state 是 running / done / failed。 */
+async function queryMilky(sdk, jobId) {
+  const response = await sdk.runtime.fetch(
+    "self",
+    `/milky/job?id=${encodeURIComponent(jobId)}`,
+    { method: "GET", timeoutMs: 25000 },
+  );
+  const job = await response.json();
+  if (!job?.ok) {
+    return { ok: false, state: "unknown", error: String(job?.error ?? "任务不在了") };
+  }
+  return {
+    ok: true,
+    state: String(job.state ?? "unknown"),
+    status: Number(job.status) || 0,
+    body: String(job.body ?? ""),
+    error: job.error ? String(job.error) : null,
+    size: Number(job.size) || null,
+    percent: typeof job.percent === "number" ? job.percent : null,
+    total: Number(job.total) || null,
+    startedAt: Number(job.startedAt) || null,
+  };
+}
 
 /** 只用来拿入口；真正的动作不走它。 */
 export const SERVICE = "app:hanaonebot/call";
@@ -115,11 +158,10 @@ export function resetEndpoint() {
  * 传输是 Milky，由常驻 runtime 代发。失败一律翻成 { ok:false, code, message }，不抛异常。
  */
 async function callAction(sdk, api, params, timeoutMs) {
-  const dataDir = sdk.dataDir ?? ".";
   let started = null;
   try {
     const { url, token } = await resolveEndpoint(sdk);
-    started = await milkyForward(sdk, dataDir, { url, token, api, params, timeoutMs });
+    started = await forwardMilky(sdk, { url, token, api, params, timeoutMs });
   } catch (error) {
     const message = error && typeof error.message === "string" ? error.message : String(error);
     const code = /timed? ?out|timeout/i.test(message) ? "REQUEST_TIMEOUT" : "SERVICE_UNAVAILABLE";
@@ -130,7 +172,7 @@ async function callAction(sdk, api, params, timeoutMs) {
   const jobId = started?.jobId ?? "";
   if (!jobId) return { ok: false, code: "BAD_REPLY", message: "转发服务没有给出任务号" };
 
-  const finished = await waitJob(sdk, dataDir, jobId, timeoutMs);
+  const finished = await waitJob(sdk, jobId, timeoutMs);
   if (!finished.ok) {
     if (finished.state === "timeout") {
       return { ok: false, code: "REQUEST_TIMEOUT", message: finished.error ?? "等协议端回应超时" };
@@ -154,10 +196,10 @@ async function callAction(sdk, api, params, timeoutMs) {
 }
 
 /** 等一个转发任务到终态。普通 API 一两百毫秒就回来，上传才需要久等。 */
-async function waitJob(sdk, dataDir, jobId, timeoutMs) {
+async function waitJob(sdk, jobId, timeoutMs) {
   const deadline = Date.now() + Math.max(8000, Number(timeoutMs) || 30000);
   for (;;) {
-    const job = await milkyJob(sdk, dataDir, jobId);
+    const job = await queryMilky(sdk, jobId);
     if (!job.ok) return { ok: false, state: "unknown", error: job.error };
     if (job.state !== "running") return job;
     if (Date.now() > deadline) return { ok: false, state: "timeout", error: "等协议端回应超时" };
@@ -234,7 +276,6 @@ function toFileUri(file) {
 }
 
 export async function startUpload(sdk, { groupId, file, name, folder }) {
-  const dataDir = sdk.dataDir ?? ".";
   const params = {
     group_id: Number(groupId),
     file_uri: toFileUri(file),
@@ -251,7 +292,7 @@ export async function startUpload(sdk, { groupId, file, name, folder }) {
   try {
     const { url, token } = await resolveEndpoint(sdk);
     // 不等完：上传可能要几分钟，先取得任务号，进度用 uploadJob 问
-    const started = await milkyForward(sdk, dataDir, {
+    const started = await forwardMilky(sdk, {
       url,
       token,
       api: ACTIONS.uploadFile,
@@ -276,7 +317,7 @@ export async function startUpload(sdk, { groupId, file, name, folder }) {
  * 淘汰时是 `unknown`，那也是一种终态——继续等下去不会等出结果。
  */
 export async function uploadJob(sdk, jobId) {
-  const job = await milkyJob(sdk, sdk.dataDir ?? ".", jobId);
+  const job = await queryMilky(sdk, jobId);
   if (!job.ok) {
     // 只有“任务不在服务里”才是终态；查询本身失败要能让调用方重试
     if (String(job.error ?? "").includes("job_unknown")) {

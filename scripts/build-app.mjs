@@ -5,8 +5,8 @@
  *
  *   manifest.json
  *   icon.svg              ← manifest.icon 指向的包根身份图（源 assets/icon.svg）
- *   bin/app.mjs           ← 服务端单入口（rspack，node 内建模块 external）
- *   runtime/downloader.mjs ← 受管 runtime 里的下载器，独立入口，不被 bundle
+ *   bin/app.mjs           ← 壳（rspack，node 内建模块 external）
+ *   runtime/service.mjs    ← 身体（rspack，下载器与连接池已 bundle 进去）
  *   ui/                   ← 壳页 + 打包产物 + assets/，不含 ui/src/
  *
  * 组装是**白名单**：只有点名列入的东西会进包，源码树里多出什么都不影响交付面。
@@ -67,24 +67,24 @@ function runBuild(script, failMessage) {
 }
 
 /**
- * 服务端单入口：src/app.js → dist/bin/app.mjs。
+ * 服务端两个入口：壳（src/app.js → dist/bin/app.mjs）、身体（runtime/service.mjs
+ * → dist/runtime/service.mjs）。
  *
- * node 内建模块全部外部化（externalsPresets.node）——它们由宿主进程提供，不该打进产物。
+ * 身体必须 bundle：它的域模块在 src/lib/ 里，而安装目录里没有源码树。
+ * node 内建模块全部外部化（externalsPresets.node）——它们由宿主进程提供。
  * 产物是 ESM（.mjs 自带 ESM 语义），所以不随包 package.json。
  * importMeta 保持运行时语义：构建期固化成构建机绝对路径的话，换台机器就指错。
  */
-function buildServer() {
-  const entry = path.join(ROOT, "src", "app.js");
+function buildBundle({ entry, outDir, name, label }) {
   if (!existsSync(entry)) {
-    console.error("[build-app] 缺服务端入口 src/app.js");
+    console.error("[build-app] 缺构入口 " + rel(entry));
     process.exit(1);
   }
-  const outDir = path.join(DIST, "bin");
   const config = {
     mode: "production",
     devtool: false,
     target: "node",
-    entry: { app: entry },
+    entry: { [name]: entry },
     output: {
       path: outDir,
       filename: "[name].mjs",
@@ -102,7 +102,7 @@ function buildServer() {
       splitChunks: false,
       runtimeChunk: false,
     },
-    resolve: { extensions: [".js", ".json"] },
+    resolve: { extensions: [".js", ".mjs", ".json"] },
     performance: { hints: false },
     stats: "errors-warnings",
   };
@@ -111,15 +111,15 @@ function buildServer() {
       if (err) return reject(err);
       const info = stats.toJson({ all: false, assets: true, errors: true, warnings: true });
       for (const w of info.warnings || []) {
-        console.log("[build-app] 服务端警告: " + (w.message || "").split("\n")[0]);
+        console.log("[build-app] " + label + "警告: " + (w.message || "").split("\n")[0]);
       }
       if (stats.hasErrors()) {
-        for (const e of info.errors || []) console.error("[build-app] 服务端错误: " + e.message);
-        return reject(new Error("服务端构建失败"));
+        for (const e of info.errors || []) console.error("[build-app] " + label + "错误: " + e.message);
+        return reject(new Error(label + "构建失败"));
       }
-      const out = path.join(outDir, "app.mjs");
-      if (!existsSync(out)) return reject(new Error("未产出 dist/bin/app.mjs"));
-      log("dist/bin/app.mjs  " + (statSync(out).size / 1024).toFixed(1) + " KB");
+      const out = path.join(outDir, name + ".mjs");
+      if (!existsSync(out)) return reject(new Error("未产出 " + rel(out)));
+      log(rel(out) + "  " + (statSync(out).size / 1024).toFixed(1) + " KB");
       resolve();
     });
   });
@@ -130,9 +130,22 @@ async function main() {
   rmSync(DIST, { recursive: true, force: true });
   mkdirSync(DIST, { recursive: true });
 
-  // 1) 服务端单入口与页面产物。
-  log("打包服务端单入口（src/app.js → dist/bin/app.mjs）…");
-  await buildServer();
+  // 1) 两个服务端入口与页面产物。
+  log("打包壳（src/app.js → dist/bin/app.mjs）…");
+  await buildBundle({
+    entry: path.join(ROOT, "src", "app.js"),
+    outDir: path.join(DIST, "bin"),
+    name: "app",
+    label: "壳",
+  });
+
+  log("打包身体（runtime/service.mjs → dist/runtime/service.mjs）…");
+  await buildBundle({
+    entry: path.join(ROOT, "runtime", "service.mjs"),
+    outDir: path.join(DIST, "runtime"),
+    name: "service",
+    label: "身体",
+  });
 
   log("打包页面产物（ui/src/*.js → dist/ui/*.bundle.*）…");
   runBuild("build-ui.mjs", "页面构建失败");
@@ -150,12 +163,8 @@ async function main() {
     total += copyInto(path.join(ROOT, "LICENSE"), path.join(DIST, "LICENSE"));
   }
 
-  // 3) 受管 runtime：下载服务与连接池是独立入口，由 ctx.runtime.start 直接拉起，不进 app.mjs。
-  mkdirSync(path.join(DIST, "runtime"), { recursive: true });
-  for (const name of ["downloader.mjs", "service.mjs", "pool.mjs"]) {
-    total += copyInto(path.join(ROOT, "runtime", name), path.join(DIST, "runtime", name));
-  }
-
+  // 3) 受管 runtime：身体是独立入口，由 ctx.runtime.start 直接拉起，不进 app.mjs。
+  //    下载器与连接池已经被 bundle 进 service.mjs，交付树里不再单独出现。
   // 4) ui/：壳页 + assets + 构建产物，不含 ui/src/。
   const uiOut = path.join(DIST, "ui");
   for (const name of ["releases.html"]) {
@@ -225,7 +234,7 @@ async function main() {
     process.exit(1);
   }
   const runtimeFiles = readdirSync(path.join(DIST, "runtime"));
-  const allowed = ["downloader.mjs", "service.mjs", "pool.mjs"];
+  const allowed = ["service.mjs"];
   const unexpected = runtimeFiles.filter((name) => !allowed.includes(name));
   if (unexpected.length) {
     console.error("[build-app] dist/runtime/ 出现了预期外的文件：" + unexpected.join("、"));
