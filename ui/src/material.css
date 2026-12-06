@@ -1,0 +1,558 @@
+/* ==========================================================================
+   Material 3 外观层（oh-releases）。
+   --------------------------------------------------------------------------
+   这一层只做两件事：
+     1. 把宿主主题里的颜色/字体映射成 M3 的 role 和 type scale；
+     2. 给本地 m3.js 控件和页面自己的类换上 M3 的形状、色调与字阶。
+
+   它必须在 SDK 和 App 原有 CSS 之后导入，同名属性才会覆盖。
+   布局、间距、卡面裁角规则都不在这里改。
+   ========================================================================== */
+
+:root {
+  /* color roles：全部从宿主主题派生，换主题/暗色不用另维护一套 */
+  --m3-primary: var(--accent);
+  --m3-on-primary: var(--on-accent, #fff);
+  --m3-primary-container: var(--accent-light);
+  --m3-on-primary-container: var(--accent);
+  --m3-surface: var(--bg);
+  --m3-surface-container-lowest: color-mix(in srgb, var(--bg) 96%, var(--text) 4%);
+  --m3-surface-container-low: color-mix(in srgb, var(--sidebar-bg) 34%, var(--bg));
+  --m3-surface-container: color-mix(in srgb, var(--sidebar-bg) 50%, var(--bg));
+  --m3-surface-container-high: color-mix(in srgb, var(--sidebar-bg) 64%, var(--bg));
+  --m3-on-surface: var(--text);
+  --m3-on-surface-variant: var(--text-muted);
+  --m3-outline: var(--border);
+  --m3-outline-variant: color-mix(in srgb, var(--border) 55%, transparent);
+  --m3-error: var(--danger, #b3261e);
+  --m3-scrim: color-mix(in srgb, var(--text) 8%, transparent);
+
+  /* shape */
+  --m3-radius-xs: 4px;
+  --m3-radius-sm: 8px;
+  --m3-radius-md: 12px;
+  --m3-radius-lg: 16px;
+  --m3-radius-xl: 28px;
+  --m3-radius-full: 999px;
+
+  /* type scale（系统字体，不额外打包 Roboto） */
+  --m3-font: var(--font-ui, system-ui, -apple-system, "Segoe UI", sans-serif);
+  --m3-label: 12px;
+  --m3-label-line: 1.4;
+  --m3-body: 14px;
+  --m3-body-line: 1.7;
+  --m3-body-lg: 15px;
+  --m3-title: 16px;
+  --m3-title-line: 1.4;
+  --m3-headline: 22px;
+  --m3-headline-line: 1.3;
+}
+
+/* ── 本地控件：按钮 ─────────────────────────────────────────────── */
+.m3-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: var(--m3-radius-full);
+  font-family: var(--m3-font);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background var(--duration-fast, 0.15s) var(--ease-out, ease),
+    color var(--duration-fast, 0.15s) var(--ease-out, ease),
+    box-shadow var(--duration-fast, 0.15s) var(--ease-out, ease),
+    opacity var(--duration-fast, 0.15s) var(--ease-out, ease);
+}
+
+.m3-btn:focus-visible {
+  outline: 2px solid var(--m3-primary);
+  outline-offset: 2px;
+}
+
+.m3-btn--sm {
+  height: 36px;
+  padding: 0 14px;
+  font-size: var(--m3-label);
+  line-height: var(--m3-label-line);
+}
+
+.m3-btn--md {
+  height: 40px;
+  padding: 0 20px;
+  font-size: var(--m3-body);
+  line-height: var(--m3-body-line);
+}
+
+.m3-btn--filled {
+  background: var(--m3-primary);
+  color: var(--m3-on-primary);
+}
+.m3-btn--filled:not(:disabled):hover {
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 30%, transparent), 0 1px 3px 1px color-mix(in srgb, var(--text) 15%, transparent);
+}
+
+.m3-btn--tonal {
+  background: var(--m3-surface-container-high);
+  color: var(--m3-on-surface);
+}
+.m3-btn--tonal:not(:disabled):hover {
+  background: var(--m3-surface-container);
+}
+
+.m3-btn--text {
+  background: transparent;
+  color: var(--m3-primary);
+}
+.m3-btn--text:not(:disabled):hover {
+  background: color-mix(in srgb, var(--m3-primary) 8%, transparent);
+}
+
+.m3-btn--danger {
+  background: var(--m3-error);
+  color: #fff;
+}
+
+.m3-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+  box-shadow: none;
+}
+
+/* ── 本地控件：segmented tabs ───────────────────────────────────── */
+.m3-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.m3-tabs--segmented {
+  padding: 3px;
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-full);
+  background: var(--m3-surface-container);
+}
+
+.m3-tabs--segmented .m3-tab {
+  flex: 0 0 auto;
+}
+
+.m3-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--m3-radius-full);
+  background: transparent;
+  color: var(--m3-on-surface-variant);
+  font-family: var(--m3-font);
+  font-size: var(--m3-label);
+  font-weight: 500;
+  line-height: var(--m3-label-line);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--duration-fast, 0.15s) var(--ease-out, ease),
+    color var(--duration-fast, 0.15s) var(--ease-out, ease);
+}
+
+.m3-tab:not(.is-selected):hover {
+  background: color-mix(in srgb, var(--m3-on-surface) 6%, transparent);
+}
+
+.m3-tab.is-selected {
+  background: var(--m3-primary);
+  color: var(--m3-on-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 18%, transparent);
+}
+
+.m3-tab:focus-visible {
+  outline: 2px solid var(--m3-primary);
+  outline-offset: 1px;
+}
+
+/* ── 本地控件：select ───────────────────────────────────────────── */
+.m3-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.m3-select select {
+  appearance: none;
+  box-sizing: border-box;
+  height: 36px;
+  max-width: 100%;
+  padding: 0 30px 0 12px;
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-sm);
+  background: transparent;
+  color: var(--m3-on-surface);
+  font-family: var(--m3-font);
+  font-size: 13px;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.m3-select select:focus-visible {
+  outline: 2px solid var(--m3-primary);
+  outline-offset: 1px;
+}
+
+.m3-select select:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.m3-select__chevron {
+  position: absolute;
+  right: 11px;
+  pointer-events: none;
+  color: var(--m3-on-surface-variant);
+  font-size: 10px;
+  line-height: 1;
+}
+
+/* ── 本地控件：switch ───────────────────────────────────────────── */
+.m3-switch {
+  position: relative;
+  flex: none;
+  width: 46px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-full);
+  background: var(--m3-surface-container);
+  cursor: pointer;
+  transition:
+    background var(--duration-fast, 0.15s) var(--ease-out, ease),
+    border-color var(--duration-fast, 0.15s) var(--ease-out, ease);
+}
+
+.m3-switch.is-on {
+  background: var(--m3-primary);
+  border-color: var(--m3-primary);
+}
+
+.m3-switch:focus-visible {
+  outline: 2px solid var(--m3-primary);
+  outline-offset: 2px;
+}
+
+.m3-switch__thumb {
+  position: absolute;
+  top: 50%;
+  left: 4px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--m3-on-surface-variant);
+  transform: translateY(-50%);
+  transition:
+    left var(--duration-fast, 0.15s) var(--ease-out, ease),
+    width var(--duration-fast, 0.15s) var(--ease-out, ease),
+    background var(--duration-fast, 0.15s) var(--ease-out, ease);
+}
+
+.m3-switch.is-on .m3-switch__thumb {
+  left: 24px;
+  width: 20px;
+  background: var(--m3-on-primary);
+}
+
+/* ── 本地控件：text field ───────────────────────────────────────── */
+.m3-input {
+  box-sizing: border-box;
+  height: 36px;
+  min-width: 0;
+  padding: 0 12px;
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-sm);
+  background: transparent;
+  color: var(--m3-on-surface);
+  font-family: var(--m3-font);
+  font-size: 13px;
+}
+
+.m3-input:focus-visible {
+  outline: 2px solid var(--m3-primary);
+  outline-offset: -1px;
+}
+
+.m3-input::placeholder {
+  color: var(--m3-on-surface-variant);
+  opacity: 0.75;
+}
+
+.m3-input:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* ── 本地控件：spinner ──────────────────────────────────────────── */
+.m3-spinner {
+  flex: none;
+  animation: m3-spin var(--duration-spinner, 0.8s) linear infinite;
+}
+
+.m3-spinner__arc {
+  animation: m3-dash 1.4s ease-in-out infinite;
+}
+
+@keyframes m3-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes m3-dash {
+  0% {
+    stroke-dasharray: 0.5 65;
+    stroke-dashoffset: 0;
+  }
+  50% {
+    stroke-dasharray: 29 65;
+    stroke-dashoffset: -11;
+  }
+  100% {
+    stroke-dasharray: 29 65;
+    stroke-dashoffset: -40;
+  }
+}
+
+/* 加载态：spinner + 标签 */
+.m3-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--m3-on-surface-variant);
+  font-family: var(--m3-font);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.m3-busy__label {
+  min-width: 0;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+   页面自己的类：把原来的色块/圆角/字阶换成 M3 的 role 与 scale。
+   ══════════════════════════════════════════════════════════════════ */
+
+/* 顶部 app bar */
+.or-head {
+  background: var(--m3-surface);
+  border-bottom: 1px solid var(--m3-outline-variant);
+}
+
+.or-head__title {
+  font-size: var(--m3-headline);
+  line-height: var(--m3-headline-line);
+  font-weight: 500;
+  color: var(--m3-on-surface);
+}
+
+.or-head__meta {
+  color: var(--m3-on-surface-variant);
+  opacity: 1;
+}
+
+.or-head__warn {
+  color: var(--m3-error);
+}
+
+/* 徽标 → M3 chip */
+.or-card .hs-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--m3-outline-variant);
+  border-radius: var(--m3-radius-sm);
+  background: var(--m3-surface-container);
+  color: var(--m3-on-surface-variant);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.or-card .hs-badge--good {
+  background: var(--m3-primary-container);
+  border-color: transparent;
+  color: var(--m3-on-primary-container);
+}
+
+.or-card .hs-badge--warn {
+  background: color-mix(in srgb, var(--m3-error) 12%, var(--m3-surface));
+  border-color: transparent;
+  color: var(--m3-error);
+}
+
+/* 内层面板 → M3 surface container */
+.or-panel {
+  border-radius: var(--m3-radius-md);
+  background: var(--m3-surface-container-low);
+}
+
+.or-notice {
+  border-radius: var(--m3-radius-md);
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+}
+
+.or-notice--warn {
+  background: color-mix(in srgb, var(--m3-error) 10%, var(--m3-surface));
+  color: var(--m3-on-surface);
+}
+
+.or-asset-retry {
+  border-radius: var(--m3-radius-md);
+}
+
+/* 版本头 */
+.or-version__tag {
+  font-size: 24px;
+  line-height: 1.25;
+  font-weight: 500;
+  color: var(--m3-on-surface);
+}
+
+.or-version__new {
+  border-radius: var(--m3-radius-full);
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+}
+
+.or-version__sub,
+.or-source,
+.or-source__label,
+.or-source__url {
+  color: var(--m3-on-surface-variant);
+}
+
+/* 摘要 / 条目 */
+.or-summary {
+  font-size: var(--m3-body-lg);
+  line-height: 1.75;
+  color: var(--m3-on-surface);
+}
+
+.or-items .or-item {
+  border-left-color: var(--m3-outline-variant);
+}
+
+.or-items .or-item--high {
+  border-left-color: var(--m3-primary);
+}
+
+.or-items .or-item--low {
+  border-left-color: var(--m3-outline);
+}
+
+.or-item__title {
+  font-size: var(--m3-title);
+  line-height: var(--m3-title-line);
+  font-weight: 500;
+  color: var(--m3-on-surface);
+}
+
+.or-item__body,
+.or-item__detail {
+  color: var(--m3-on-surface-variant);
+}
+
+.or-item__detail::before {
+  background: var(--m3-outline);
+}
+
+/* 资产行 */
+.or-asset__file {
+  color: var(--m3-on-surface);
+}
+
+.or-asset__size {
+  color: var(--m3-on-surface-variant);
+}
+
+/* 下载胶囊 → M3 outlined / tonal button */
+.or-pill {
+  border-radius: var(--m3-radius-full);
+  border-color: var(--m3-outline);
+  color: var(--m3-on-surface-variant);
+}
+
+.or-pill--done {
+  background: var(--m3-surface-container);
+}
+
+button.or-pill--idle,
+button.or-pill--failed {
+  color: var(--m3-on-surface);
+}
+
+button.or-pill--idle:hover,
+button.or-pill--failed:hover {
+  background: var(--m3-surface-container);
+}
+
+/* 设置页 */
+.or-set-notice {
+  border-radius: var(--m3-radius-md);
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+}
+
+.or-set-notice--warn {
+  background: color-mix(in srgb, var(--m3-error) 10%, var(--m3-surface));
+  color: var(--m3-on-surface);
+}
+
+.or-set-notice__title {
+  color: var(--m3-on-surface);
+}
+
+.or-mirror {
+  border-radius: var(--m3-radius-md);
+  border-color: var(--m3-outline);
+  background: var(--m3-surface);
+}
+
+.or-set-mono,
+.or-mirror__index {
+  border-radius: var(--m3-radius-xs);
+  background: var(--m3-surface-container);
+  color: var(--m3-on-surface);
+}
+
+.or-set-muted,
+.or-mirror__hint,
+.or-set-savehint {
+  color: var(--m3-on-surface-variant);
+}
+
+/* 设置行：M3 列表行的节奏，去掉 SDK 自带的上下大留白 */
+.or-set-root .or-set-stack > .o {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+/* 下载页与设置页里的进度条轨道 */
+.or-ring__track {
+  stroke: var(--m3-outline-variant);
+}
+
+.or-ring__fill {
+  stroke: var(--m3-primary);
+}

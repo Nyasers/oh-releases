@@ -5,20 +5,19 @@ import {
   AnimatedList,
   AnimatedListItem,
   AppUiProvider,
-  Button,
-  Busy,
   EmptyState,
   ErrorState,
   FadeIn,
-  Tabs,
   Tooltip,
 } from "@hana/app-sdk/components";
+import { Busy, Button, Tabs } from "./m3.js";
 import "@hana/app-sdk/components.css";
 import "./hana-card-style.css";
 import "./page.css";
 import "./settings.css";
 import "./downloads.css";
 import "./releases.css";
+import "./material.css";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
 import { SettingsPanel } from "./settings-panel.js";
 import { TasksPanel } from "./downloads-panel.js";
@@ -706,6 +705,11 @@ function ReleasesCard() {
   const [detailError, setDetailError] = React.useState(null);
   const [checking, setChecking] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  /**
+   * 顶栏「刷新」的序号。版本页自己重拉 boot/loadState，设置页与任务页
+   * 各自监听这个值，切到哪一页就刷新哪一页，而不是只刷主页。
+   */
+  const [refreshNonce, setRefreshNonce] = React.useState(0);
   const [downloading, setDownloading] = React.useState({});
   const [downloadingVersion, setDownloadingVersion] = React.useState(false);
   /**
@@ -1140,6 +1144,7 @@ function ReleasesCard() {
     setRefreshing(true);
     setNotice(null);
     try {
+      setRefreshNonce((n) => n + 1);
       await boot();
       await loadState();
     } finally {
@@ -1471,6 +1476,20 @@ function ReleasesCard() {
 
   // ---- 渲染
 
+  /**
+   * 切视图时顺手把新视图该拉的也拉一遍。
+   *
+   * 设置/任务面板本就会在挂载时自拉，但顶栏读数（版本数、上次检查）只在
+   * loadState 里更新；切页不重拉就会停在上一次的读数上。
+   */
+  const onViewChange = React.useCallback(
+    (next) => {
+      setView(next);
+      loadState().catch(() => {});
+    },
+    [loadState],
+  );
+
   const head = h(StatusHead, {
     state: appState,
     counts: appState?.counts ?? { versions: list.total },
@@ -1480,61 +1499,64 @@ function ReleasesCard() {
     refreshing,
     checking,
     view,
-    onViewChange: setView,
+    onViewChange,
   });
 
   /**
-   * 下载视图。
+   * 下载 / 设置 / 版本三页常驻，切页只换显示的那一层，不卸载重建。
    *
-   * 和设置共用外层的滚动容器与间距，只是内容不同。下载列表可能很长，
-   * 所以它自带滚动而不是把整张卡拉高。
+   * 这样顶栏的「刷新」能一次把三份数据都重拉（nonce 一变，三个面板都会响应），
+   * 也保住各自的面板状态：设置页的镜像草稿、任务页的滚动位置、版本页的翻页位置。
    */
-  if (view === VIEW_TASKS) {
-    return h(
+  const tasksView = h(
+    "div",
+    { className: "or-view" + (view === VIEW_TASKS ? "" : " or-view-hidden") },
+    h(
       "div",
-      { className: "or-card" },
-      head,
+      { className: "or-set-body" },
       h(
         "div",
-        { className: "or-set-body" },
-        h(
-          "div",
-          { className: "or-set-view" },
-          h(TasksPanel, { onToast: (message, tone) => setNotice(message, tone) }),
-        ),
+        { className: "or-set-view" },
+        h(TasksPanel, {
+          key: "tasks-" + refreshNonce,
+          active: view === VIEW_TASKS,
+          onToast: (message, tone) => setNotice(message, tone),
+          refreshNonce,
+        }),
       ),
-    );
-  }
+    ),
+  );
 
-  /**
-   * 设置视图。
-   *
-   * 顶栏共用：切换开关在它里面，两个视图才像是在同一张卡上切开的两半。
-   * 保存后把 /state 重拉一次，顶栏的“定时检查已暂停”之类的提示才不会滞后。
-   */
-  if (view === VIEW_SETTINGS) {
-    return h(
+  const settingsView = h(
+    "div",
+    { className: "or-view" + (view === VIEW_SETTINGS ? "" : " or-view-hidden") },
+    h(
       "div",
-      { className: "or-card" },
-      head,
+      { className: "or-set-body" },
       h(
         "div",
-        { className: "or-set-body" },
-        h(
-          "div",
-          { className: "or-set-view" },
-          h(SettingsPanel, { onSaved: () => loadState().catch(() => {}) }),
-        ),
+        { className: "or-set-view" },
+        h(SettingsPanel, {
+          key: "settings-" + refreshNonce,
+          onSaved: () => loadState().catch(() => {}),
+          refreshNonce,
+        }),
       ),
-    );
-  }
+    ),
+  );
 
   if (status === "loading") {
     return h(
       "div",
       { className: "or-card" },
       head,
-      h("div", { className: "or-state" }, h(Busy, { label: "正在载入版本…" })),
+      h(
+        "div",
+        { className: "or-view" + (view === VIEW_RELEASES ? "" : " or-view-hidden") },
+        h("div", { className: "or-state" }, h(Busy, { label: "正在载入版本…" })),
+      ),
+      tasksView,
+      settingsView,
     );
   }
 
@@ -1545,13 +1567,19 @@ function ReleasesCard() {
       head,
       h(
         "div",
-        { className: "or-state" },
-        h(ErrorState, {
-          title: "读不到版本数据",
-          message: error?.message ?? "未知错误",
-          action: h(Button, { variant: "secondary", size: "sm", onClick: boot }, "重试"),
-        }),
+        { className: "or-view" + (view === VIEW_RELEASES ? "" : " or-view-hidden") },
+        h(
+          "div",
+          { className: "or-state" },
+          h(ErrorState, {
+            title: "读不到版本数据",
+            message: error?.message ?? "未知错误",
+            action: h(Button, { variant: "secondary", size: "sm", onClick: boot }, "重试"),
+          }),
+        ),
       ),
+      tasksView,
+      settingsView,
     );
   }
 
@@ -1569,30 +1597,36 @@ function ReleasesCard() {
       head,
       h(
         "div",
-        { className: "or-body" },
+        { className: "or-view" + (view === VIEW_RELEASES ? "" : " or-view-hidden") },
         h(
           "div",
-          { className: "or-inner" },
+          { className: "or-body" },
           h(
             "div",
-            { className: "or-state" },
-            h(EmptyState, {
-              title: backfillRunning ? "正在获取历史版本" : "还没有版本数据",
-              description: backfillRunning
-                ? "首条版本取回来就会出现在这里，不必等它全部跑完。"
-                : "点“检查”手动取一次，或等定时检查到点。",
-              action: h(
-                Button,
-                { variant: "secondary", size: "sm", onClick: onRefresh },
-                "刷新看看",
-              ),
-            }),
-            backfillRunning && storedCount === null
-              ? h(Busy, { label: "正在回填…" })
-              : null,
+            { className: "or-inner" },
+            h(
+              "div",
+              { className: "or-state" },
+              h(EmptyState, {
+                title: backfillRunning ? "正在获取历史版本" : "还没有版本数据",
+                description: backfillRunning
+                  ? "首条版本取回来就会出现在这里，不必等它全部跑完。"
+                  : "点“检查”手动取一次，或等定时检查到点。",
+                action: h(
+                  Button,
+                  { variant: "secondary", size: "sm", onClick: onRefresh },
+                  "刷新看看",
+                ),
+              }),
+              backfillRunning && storedCount === null
+                ? h(Busy, { label: "正在回填…" })
+                : null,
+            ),
           ),
         ),
       ),
+      tasksView,
+      settingsView,
     );
   }
 
@@ -1861,7 +1895,14 @@ function ReleasesCard() {
       )
     : null;
 
-  return h("div", { className: "or-card" }, head, pinned, body, foot);
+  return h(
+    "div",
+    { className: "or-card" },
+    head,
+    h("div", { className: "or-view" + (view === VIEW_RELEASES ? "" : " or-view-hidden") }, pinned, body, foot),
+    tasksView,
+    settingsView,
+  );
 }
 
 // ---------------------------------------------------------------- 挂载

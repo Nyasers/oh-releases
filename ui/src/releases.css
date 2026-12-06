@@ -55,6 +55,18 @@ body.hs-page {
   container-name: or-card;
 }
 
+/* 三页常驻：切页只隐藏/显示这一层，不卸载重建。 */
+.or-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.or-view-hidden {
+  display: none !important;
+}
+
 /* ── 顶部状态条：版本计数、回填状态、上次检查 ─────────────────────── */
 .or-head {
   flex: none;
@@ -128,6 +140,40 @@ body.hs-page {
   align-items: center;
   gap: var(--hs-space-6);
   flex: none;
+}
+
+/* 顶栏动作按钮里的加载转圈（SVG）。圆头短划线让弧线两端是半圆，
+   不像 border 拼的缺口环那样留下直角切面。
+   弧长在转动中伸缩：从一小段长到近四分之三圈，再被 offset 带回去，
+   看上去像一条在环上伸长的线，而不是一块固定的缺口。 */
+.or-spinner {
+  flex: none;
+  animation: or-spin var(--duration-spinner, 0.8s) linear infinite;
+}
+
+.or-spinner__arc {
+  animation: or-dash 1.4s ease-in-out infinite;
+}
+
+@keyframes or-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes or-dash {
+  0% {
+    stroke-dasharray: 0.5 65;
+    stroke-dashoffset: 0;
+  }
+  50% {
+    stroke-dasharray: 29 65;
+    stroke-dashoffset: -11;
+  }
+  100% {
+    stroke-dasharray: 29 65;
+    stroke-dashoffset: -40;
+  }
 }
 
 /* 定时检查出问题的那个读数：它是第二行里唯一需要被注意的东西。 */

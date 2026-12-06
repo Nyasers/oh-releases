@@ -1,19 +1,14 @@
 import { hana } from "@hana/app-sdk/ui";
 import React from "react";
 import {
-  Button,
-  Busy,
   ErrorState,
   Inline,
-  Select,
   SettingsPage,
   SettingsRow,
   SettingsSection,
   SettingsStack,
-  Switch,
-  Tabs,
-  TextInput,
 } from "@hana/app-sdk/components";
+import { Busy, Button, Select, Switch, Tabs, TextInput } from "./m3.js";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
 
 /**
@@ -359,6 +354,7 @@ function SourceList({ builtinSources, mirrors, maxMirrors, onSave }) {
           spellCheck: false,
           placeholder: full ? "已达上限" : "https://mirror.example/${tag}/${asset}",
           "aria-label": "镜像前缀",
+          className: "or-source-draft",
           disabled: full,
           onKeyDown: (event) => {
             if (event.key === "Enter") add();
@@ -738,7 +734,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
 
 // ---------------------------------------------------------------- 面板
 
-export function SettingsPanel({ onSaved }) {
+export function SettingsPanel({ onSaved, refreshNonce }) {
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState(null);
 
@@ -813,8 +809,10 @@ export function SettingsPanel({ onSaved }) {
     if (payload?.groupService !== undefined) setGroupService(payload.groupService ?? null);
   }, []);
 
-  const load = React.useCallback(async () => {
-    setLoading(true);
+  const load = React.useCallback(async (soft = false) => {
+    // 重试按钮直接把 onClick 交给 load，第一个参数会是事件对象；只有显式传 true 才算软重载。
+    const isSoft = soft === true;
+    if (!isSoft) setLoading(true);
     setLoadError(null);
     try {
       const payload = await api("settings");
@@ -822,13 +820,22 @@ export function SettingsPanel({ onSaved }) {
     } catch (error) {
       setLoadError(error);
     } finally {
-      setLoading(false);
+      if (!isSoft) setLoading(false);
     }
   }, [applyServerSettings]);
 
   React.useEffect(() => {
     load();
   }, [load]);
+
+  // 顶栏「刷新」按当前视图生效：设置页挂在这里时，nonce 一变就软重载一次，
+  // 不切回整页的「正在读取设置…」。
+  const refreshMark = React.useRef(refreshNonce);
+  React.useEffect(() => {
+    if (refreshNonce === refreshMark.current) return;
+    refreshMark.current = refreshNonce;
+    void load(true);
+  }, [refreshNonce, load]);
 
   // ---- 恢复定时检查
 

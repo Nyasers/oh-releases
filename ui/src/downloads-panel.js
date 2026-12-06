@@ -1,6 +1,7 @@
 import { hana } from "@hana/app-sdk/ui";
 import React from "react";
-import { Button, Busy, EmptyState, ErrorState, Tabs, Tooltip } from "@hana/app-sdk/components";
+import { EmptyState, ErrorState, Tooltip } from "@hana/app-sdk/components";
+import { Busy, Button, Tabs } from "./m3.js";
 
 /**
  * 任务视图（ui/src/releases.js 调用）。
@@ -459,7 +460,7 @@ function UploadRow({ item, onRetry, busy }) {
 
 // ---------------------------------------------------------------- 主体
 
-export function TasksPanel({ onToast }) {
+export function TasksPanel({ onToast, refreshNonce, active = true }) {
   const [data, setData] = React.useState(null);
   const [error, setError] = React.useState(null);
   const [loading, setLoading] = React.useState(true);
@@ -513,6 +514,14 @@ export function TasksPanel({ onToast }) {
     load();
   }, [load]);
 
+  // 顶栏「刷新」按当前视图生效：任务页挂在这里时，nonce 一变就重拉一次。
+  const refreshMark = React.useRef(refreshNonce);
+  React.useEffect(() => {
+    if (refreshNonce === refreshMark.current) return;
+    refreshMark.current = refreshNonce;
+    void load();
+  }, [refreshNonce, load]);
+
   /**
    * 轮询。
    *
@@ -527,6 +536,7 @@ export function TasksPanel({ onToast }) {
     (data?.downloads ?? []).some((item) => ACTIVE_STATES.has(item.state)) ||
     uploads.some((item) => ACTIVE_UPLOAD_STATES.has(item.state));
   React.useEffect(() => {
+    if (!active) return undefined;
     const timer = setInterval(
       () => {
         load();
@@ -534,7 +544,7 @@ export function TasksPanel({ onToast }) {
       hasActive ? POLL_MS : IDLE_POLL_MS,
     );
     return () => clearInterval(timer);
-  }, [hasActive, load]);
+  }, [active, hasActive, load]);
 
   // 服务返回的 limit 与我们刚设的值一致时，撤掉覆盖。
   React.useEffect(() => {
