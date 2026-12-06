@@ -86,23 +86,27 @@ function unwrap(reply) {
   return { ok: false, code: "BAD_REPLY", message: "认不出的回应：" + JSON.stringify(reply).slice(0, 200) };
 }
 
-/** 入口缓存：url 与 JWT。换端口或重签时清掉即可 */
+/** 入口缓存：url 与 JWT。换端口或重签时清掉即可；另设短 TTL，协议端重启换了端口也能自愈 */
 let endpointCache = null;
+let endpointAt = 0;
+const ENDPOINT_TTL = 10_000;
 
-/** 问一次协议端在哪、凭什么；之后复用 */
+/** 问一次协议端在哪、凭什么；之后短时间复用 */
 async function resolveEndpoint(sdk) {
-  if (endpointCache) return endpointCache;
+  if (endpointCache && Date.now() - endpointAt < ENDPOINT_TTL) return endpointCache;
   const reply = await sdk.bus.request(SERVICE, { method: "endpoint" }, { timeout: 10000 }).catch(() => null);
   if (!reply || reply.ok !== true || typeof reply.url !== "string") {
     throw new Error(String(reply?.message ?? reply?.error ?? "协议端没有给出入口"));
   }
   endpointCache = { url: reply.url, token: String(reply.token ?? "") };
+  endpointAt = Date.now();
   return endpointCache;
 }
 
 /** 传输失败时重置入口，下回重新问（端口可能变了） */
 export function resetEndpoint() {
   endpointCache = null;
+  endpointAt = 0;
 }
 
 /**
