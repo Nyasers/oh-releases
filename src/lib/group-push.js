@@ -14,6 +14,9 @@
  * 这里的依赖全部由调用方注入（sdk、store、下载、日志），所以离线也能跑测试，
  * 不必连真实的 QQ。
  */
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
 import { describeAsset, releaseUrl } from "./upstream.js";
 import { groupUploadEnabled } from "./settings.js";
 import {
@@ -216,9 +219,9 @@ export function buildSummaryNodes({
 /**
  * 文件卡：只放安装包本体。
  *
- * 有 file_id 与 md5 的，节点里放文件本体（合并转发里就是可点开下载的文件条目），
- * 正文留一行 SHA256SUMS 当退路与校验；缺这两样的退回纯文字。
- * 摘要与变更不在这里重复，那是摘要卡的事。
+ * 有 file_id 与 md5 的，节点里放文件段（合并转发里就是可点开下载的文件条目）；
+ * 段里只引用群里那一份，不重传。缺这两样的退回纯文字，写明名字、大小与它在群文件里。
+ * SHA256SUMS 单独一条节点，负责核对；摘要与变更不在这里重复，那是摘要卡的事。
  */
 export function buildFileNodes({ publishedAt, files, senderName, senderUin }) {
   const uin = Number(senderUin) || 0;
@@ -229,8 +232,20 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin }) {
   const at = stamp ? { time: stamp } : {};
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
   for (const file of uploaded) {
-    // Milky 的消息段里没有“文件”这一类：合并转发只能放文字，
-    // 所以每份文件一条文本，写明名字、大小与它已经在群文件里。
+    if (file.file_id && file.md5) {
+      nodes.push({
+        name,
+        uin,
+        ...at,
+        segments: [
+          {
+            type: "file",
+            data: { file_id: file.file_id, name: file.name, size: Number(file.size) || 0, md5: file.md5 },
+          },
+        ],
+      });
+      continue;
+    }
     const size = formatBytes(file.size);
     const lines = [file.name];
     if (size) lines.push(size);
@@ -294,6 +309,42 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
 
   /** 同一个文件不要同时传两次：页面点了按钮，自动流程也可能同时到了这里。 */
   const inflight = new Map();
+
+  /**
+   * 本地这份文件的 md5。
+   *
+   * Milky 的上传结果与群文件列表都不带 md5，而文件段必须有：只能读本地那份自己算。
+   * 读不到（还没下、文件被删）就返回 null，那份退回纯文字条目。
+   * 按路径、大小、修改时间缓存：同一份文件重发卡片时不重算。
+   */
+  const md5Cache = new Map();
+  async function md5OfFile(tag, name) {
+    let local = null;
+    try {
+      local = await ensureLocalFile({ tag, name });
+    } catch {
+      return null;
+    }
+    const file = local && local.ok === true ? String(local.path ?? "") : "";
+    if (!file) return null;
+    try {
+      const info = await stat(file);
+      const key = file + "|" + info.size + "|" + Math.floor(info.mtimeMs);
+      const cached = md5Cache.get(key);
+      if (cached) return cached;
+      const md5 = await new Promise((resolve, reject) => {
+        const hash = createHash("md5");
+        createReadStream(file)
+          .on("data", (chunk) => hash.update(chunk))
+          .on("error", reject)
+          .on("end", () => resolve(hash.digest("hex")));
+      });
+      md5Cache.set(key, md5);
+      return md5;
+    } catch {
+      return null;
+    }
+  }
 
   /**
    * 上传闸：协议端的上传通道是独占的，多份同时推只会互相拖慢。
@@ -804,7 +855,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
    * 文件卡：这一版的安装包。传完了再发，文件条目可点开下载，末尾附 SHA256SUMS。
    *
    * 清单以群文件列表为准：这一轮可能一份没传（早就传过），也可能部分失败。
-   * 跳过的那份从列表拿 file_id/md5，仍然进文件条目。
+   * 跳过的那份从列表拿 file_id，md5 没有就本地算，仍然进文件条目。
    */
   async function announceFiles({ version, group, files, meta }) {
     const detail = store.getVersion(version.tag);
@@ -823,10 +874,11 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       const listed = remote ? remote.get(name) : null;
       return {
         name,
-        size: Number.isFinite(info.size)
-          ? info.size
-          : Number.isFinite(asset.size)
-            ? asset.size
+        // 大小以 Release 里声明的为准：群里那份与它应当是同一份文件
+        size: Number.isFinite(asset.size)
+          ? asset.size
+          : Number.isFinite(info.size)
+            ? info.size
             : Number.isFinite(listed?.size)
               ? listed.size
               : null,
@@ -835,6 +887,11 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
         md5: typeof info.md5 === "string" ? info.md5 : typeof listed?.md5 === "string" ? listed.md5 : null,
       };
     });
+    // 文件段必须带 md5：Milky 不给，就从本地那份算；算不出来这份退回纯文字条目。
+    for (const file of uploaded) {
+      if (typeof file.md5 === "string" && file.md5) continue;
+      file.md5 = await md5OfFile(version.tag, file.name);
+    }
 
     const releaseAt = store.getState("release_at:" + version.tag, null);
     const self = await resolveSelf();

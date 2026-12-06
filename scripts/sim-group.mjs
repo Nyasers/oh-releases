@@ -25,7 +25,7 @@
  * 用法：node scripts/sim-group.mjs
  */
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createGroupPusher, sweepStaleUploads } from "../src/lib/group-push.js";
@@ -34,6 +34,17 @@ import { openStore } from "../src/lib/store.js";
 
 /** 群文件列表里给每份文件造一个确定的 md5，用来测“跳过也从列表补 md5”。 */
 const md5Of = (name) => createHash("md5").update(String(name)).digest("hex");
+
+/**
+ * 本地文件就是真的文件：内容写成文件名本身，所以 md5 就是 md5Of(name)，
+ * 文件卡里的 md5 能直接对得上。文件段要求本地能算出 md5。
+ */
+const FIXTURE_DIR = mkdtempSync(path.join(os.tmpdir(), "oh-releases-fixtures-"));
+const ensureLocalFile = async ({ name }) => {
+  const target = path.join(FIXTURE_DIR, String(name));
+  writeFileSync(target, String(name), "utf8");
+  return { ok: true, path: target, size: Buffer.byteLength(String(name)), verified: true };
+};
 
 const results = [];
 function check(name, condition, detail) {
@@ -303,9 +314,22 @@ function summaryCardOf(sdk) {
   return forwardsOf(sdk).find((call) => textsOf(call).some((text) => text.includes("完整更新日志："))) ?? null;
 }
 
-/** 文件卡：节点里有“已传到群文件”的那张。 */
+/** 文件卡：带文件段的，或退回纯文字时带“已传到群文件”的那张。 */
 function filesCardOf(sdk) {
-  return forwardsOf(sdk).find((call) => textsOf(call).some((text) => text.includes("已传到群文件"))) ?? null;
+  return (
+    forwardsOf(sdk).find(
+      (call) =>
+        textsOf(call).some((text) => text.includes("已传到群文件")) || fileSegmentsOf(call).length > 0,
+    ) ?? null
+  );
+}
+
+/** 一条转发里的所有文件段。 */
+function fileSegmentsOf(call) {
+  const nodes = call?.params?.message?.[0]?.data?.messages ?? [];
+  return nodes.flatMap((node) =>
+    (Array.isArray(node.segments) ? node.segments : []).filter((seg) => seg.type === "file"),
+  );
 }
 
 async function scenario(name, fn) {
@@ -329,7 +353,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup(),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name, verified: true }),
+      ensureLocalFile,
       onEvent: (type, payload) => events.push({ type, payload }),
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
@@ -376,6 +400,24 @@ async function main() {
 
     const filesTexts = textsOf(filesCard);
     const sumsText = filesTexts.find((text) => text.startsWith("SHA256SUMS")) ?? "";
+    const fileSegments = fileSegmentsOf(filesCard);
+    check("每份文件一个文件段", fileSegments.length === 2, JSON.stringify(fileSegments));
+    check(
+      "文件段的 file_id 来自上传结果",
+      fileSegments.every((seg) => typeof seg.data.file_id === "string" && seg.data.file_id.startsWith("FILE-")),
+      JSON.stringify(fileSegments.map((seg) => seg.data.file_id)),
+    );
+    check(
+      "文件段带名字、大小与本地算出的 md5",
+      fileSegments.every((seg) => seg.data.md5 === md5Of(seg.data.name)) &&
+        fileSegments.some((seg) => seg.data.size === 598 * 1024 * 1024),
+      JSON.stringify(fileSegments.map((seg) => [seg.data.name, seg.data.size, seg.data.md5])),
+    );
+    check(
+      "文件段不走纯文字",
+      !filesTexts.some((text) => text.includes("已传到群文件")),
+      JSON.stringify(filesTexts),
+    );
     check(
       "Assets 按 SHA256SUMS 的格式一条一份",
       sumsText.includes("a".repeat(64) + "  HanaAgent-Setup-1.2.3.exe") &&
@@ -404,7 +446,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup(),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     };
     await createGroupPusher(deps).pushVersion(VERSION, { source: "auto" });
 
@@ -431,7 +473,7 @@ async function main() {
       sdk: first,
       store,
       getSettings: () => settings,
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     }).pushVersion(VERSION, { source: "auto" });
     check("库里记成 done", store.getGroupUpload("v1.2.3", "HanaAgent-Setup-1.2.3.exe")?.state === "done");
 
@@ -441,7 +483,7 @@ async function main() {
       sdk: empty,
       store,
       getSettings: () => settings,
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     }).pushVersion(VERSION, { source: "auto" });
     check("看群文件，不盲信记账，重传了", out.uploaded.length === 1, JSON.stringify(out.uploaded));
   });
@@ -452,7 +494,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup(),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("整体失败", out.ok === false);
@@ -467,7 +509,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("抖动不影响结局", out.ok === true, JSON.stringify(out));
@@ -510,7 +552,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("整体失败", out.ok === false);
@@ -553,7 +595,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("上传仍然成功", out.uploaded.length === 1, JSON.stringify(out));
@@ -569,7 +611,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe"], folder: "HanaAgent安装包" }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("上传成功", out.uploaded.length === 1, JSON.stringify(out));
@@ -585,7 +627,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe"], folder: "不存在的文件夹" }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("整体失败", out.ok === false);
@@ -615,7 +657,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     await pusher.pushVersion(VERSION, { source: "auto" });
     const forward = sdk.calls.find((call) => (call.api === "send_group_message" && call.params.message?.[0]?.type === "forward"));
@@ -666,7 +708,7 @@ async function main() {
     const base = {
       store,
       sdk: first,
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     };
     await createGroupPusher({ ...base, getSettings: () => settingsWithGroup({ suffixes: ["exe"] }) }).pushVersion(VERSION, {
       source: "auto",
@@ -706,8 +748,8 @@ async function main() {
       sdk: partialSdk,
       store,
       getSettings: () => ({ ...settingsWithGroup(), autoDownloadSuffixes: ["exe", "zip"] }),
-      ensureLocalFile: async ({ name }) =>
-        name.endsWith(".exe") ? { ok: true, path: "D:/dl/" + name } : { ok: false, message: "还没下完" },
+      ensureLocalFile: (args) =>
+        String(args.name).endsWith(".exe") ? ensureLocalFile(args) : { ok: false, message: "还没下完" },
     }).pushVersion(VERSION, { source: "auto" });
     check(
       "落地的那份先传",
@@ -744,7 +786,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     }).pushVersion(VERSION, { source: "retry" });
 
     check("只补了缺的那一份", out.uploaded.length === 1 && out.uploaded[0] === ZIP, JSON.stringify(out.uploaded));
@@ -760,7 +802,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     }).pushVersion(VERSION, { source: "retry" });
     check(
       "没东西可传就不再发卡",
@@ -774,7 +816,7 @@ async function main() {
       sdk: bare,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     }).pushVersion({ ...VERSION, tag: "v9.9.9" }, { source: "auto" });
     check(
       "群文件在就不重传（不看本地记账）",
@@ -799,7 +841,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup(),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
       onEvent: (type, payload) => events.push({ type, payload }),
     });
 
@@ -822,7 +864,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     const out = await pusher.pushAsset("v1.2.3", "a.exe");
     check("不重传", out.ok === true && out.skipped === "already-uploaded", JSON.stringify(out));
@@ -837,7 +879,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe"], announce: false }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("文件照常传上去", out.uploaded.length === 1, JSON.stringify(out));
@@ -845,26 +887,32 @@ async function main() {
     check("也没有退成普通消息", !sdk.calls.some((call) => call.api === "send_group_message"));
   });
 
-  await scenario("15. 合并转发里的文件卡写成文本条目", async ({ store }) => {
+  await scenario("15. 合并转发里的文件卡是文件段", async ({ store }) => {
     const sdk = makeSdk();
     const pusher = createGroupPusher({
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     });
     const out = await pusher.pushVersion(VERSION, { source: "auto" });
     check("整体成功", out.ok === true, JSON.stringify(out.failed));
     const forward = filesCardOf(sdk);
     check("发了文件卡", Boolean(forward), "没有文件卡");
-    const texts = textsOf(forward);
-    check("两份文件各一条", texts.filter((text) => text.includes("已传到群文件")).length === 2, JSON.stringify(texts));
+    const segments = fileSegmentsOf(forward);
+    const names = segments.map((seg) => seg.data.name);
+    check("两份文件各一个文件段", segments.length === 2, JSON.stringify(segments));
     check(
       "文件名对上",
-      texts.some((text) => text.includes("HanaAgent-Setup-1.2.3.exe")) && texts.some((text) => text.includes("HanaAgent-1.2.3-macOS-arm64.zip")),
-      JSON.stringify(texts),
+      names.includes("HanaAgent-Setup-1.2.3.exe") && names.includes("HanaAgent-1.2.3-macOS-arm64.zip"),
+      JSON.stringify(names),
     );
-    check("带大小", texts.some((text) => text.includes("598.0 MB")), JSON.stringify(texts));
+    check(
+      "带大小与 md5",
+      segments.some((seg) => seg.data.size === 598 * 1024 * 1024) &&
+        segments.every((seg) => /^[0-9a-f]{32}$/.test(String(seg.data.md5))),
+      JSON.stringify(segments.map((seg) => [seg.data.size, seg.data.md5])),
+    );
     const summaryTexts = textsOf(summaryCardOf(sdk));
     check("摘要与变更仍在摘要卡", summaryTexts[0] === "修了三处崩溃，换了新图标。", JSON.stringify(summaryTexts.slice(0, 2)));
   });
@@ -877,13 +925,19 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["exe", "zip"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     }).pushVersion({ ...VERSION, tag: "v9.9.8" }, { source: "auto" });
     check("两份都跳过", out.uploaded.length === 0 && out.results.every((i) => i.skipped === "already-uploaded"), JSON.stringify(out.results));
     const forward = filesCardOf(sdk);
     check("发了文件卡", Boolean(forward), "没有文件卡");
-    const texts = textsOf(forward);
-    check("跳过的两份仍出现在卡里", texts.filter((text) => text.includes("已传到群文件")).length === 2, JSON.stringify(texts));
+    const segments = fileSegmentsOf(forward);
+    check("跳过的两份仍出现在卡里", segments.length === 2, JSON.stringify(segments));
+    check(
+      "跳过的两份也从列表拿 file_id，md5 本地算",
+      segments.every((seg) => seg.data.file_id === "LIST-" + seg.data.name) &&
+        segments.every((seg) => seg.data.md5 === md5Of(seg.data.name)),
+      JSON.stringify(segments.map((seg) => [seg.data.file_id, seg.data.md5])),
+    );
   });
 
   await scenario("17. 单个文件也用类型名（按版本切，不靠公共前缀）", async ({ store }) => {
@@ -893,7 +947,7 @@ async function main() {
       sdk,
       store,
       getSettings: () => settingsWithGroup({ suffixes: ["deb"] }),
-      ensureLocalFile: async ({ name }) => ({ ok: true, path: "D:/dl/" + name }),
+      ensureLocalFile,
     }).pushVersion(
       {
         tag: "v1.6.20-beta",
@@ -913,6 +967,7 @@ async function main() {
   });
 
   console.log("");
+  rmSync(FIXTURE_DIR, { recursive: true, force: true });
   const failed = results.filter((item) => !item.ok);
   console.log(failed.length === 0 ? "全部通过（" + results.length + " 项）" : failed.length + " 项失败");
   process.exit(failed.length === 0 ? 0 : 1);
