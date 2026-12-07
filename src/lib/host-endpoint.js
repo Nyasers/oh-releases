@@ -1,13 +1,13 @@
 /**
  * src/lib/host-endpoint.js — 问一次协议端在哪、凭什么（壳侧）。
  *
- * 只有壳能问：`app:hanaonebot/call` 是跨 App 服务调用，要宿主授权。身体拿不到这条
- * 通道，所以由壳注册成任务 handler「hanaonebot-endpoint」，身体用一次性的计划把它
+ * 只有壳能问：`app:hana-milky/call` 是跨 App 服务调用，要宿主授权。身体拿不到这条
+ * 通道，所以由壳注册成任务 handler「hana-milky-endpoint」，身体用一次性的计划把它
  * 叫起来，从计划的 lastResult 取回 { url, token }。
  *
  * 这里留一层十秒缓存：协议端重启会换端口，但同一次编排里连着问十几次没有意义。
  */
-export const SERVICE = "app:hanaonebot/call";
+export const SERVICE = "app:hana-milky/call";
 
 /** 入口缓存：url 与 JWT。换端口或重签时清掉即可；短 TTL 让协议端重启能自愈。 */
 let cached = null;

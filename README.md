@@ -9,7 +9,7 @@
 - **展示**：一张整页卡，顶部切“版本 / 设置”；版本视图左侧版本列表，正文区是变更条目，右侧是安装包 / 压缩包 / 清单三组资产
 - **下载**：身体的下载模块维护一个全局连接池，断点续传、分片并行、进度回传，下完按官方 sha256 校验；下载源是一份模板列表（官方 CDN 与 GitHub 固定，其余自加），竞速选快的
 - **下载页**：主页第三个视图，实时看总速度、连接占用、每个任务的进度；支持暂停、继续、取消，连接数按 2 的幂调节
-- **发到群**：新版本入库后，把勾过的安装包传到指定 QQ 群的文件里，再在群里发一句话。走 [HanaOneBot](../HanaOneBot) 的 `app:hanaonebot/call` 服务，装包本身由本 App 自己下（镜像、续传、sha256 校验都在这一条路上）
+- **发到群**：新版本入库后，把勾过的安装包传到指定 QQ 群的文件里，再在群里发一句话。走 [HanaMilky](https://github.com/Nyasers/hana-milky) 的 `app:hana-milky/call` 服务，装包本身由本 App 自己下（镜像、续传、sha256 校验都在这一条路上）
 - **未读提醒**：库里有没看过的版本时，卡片页按钮与页内“版本”标签各带一颗点；停在最新一版就算看过
 
 ## 目录
@@ -57,7 +57,7 @@ vendor/                App SDK 的 tgz（构建期依赖，故入库）
 两边的通道：
 
 - 壳 → 身体：`ctx.runtime.fetch`，单次上限 30 秒。所以长活（下载、发群、回填）全在身体里跑，壳只取结果。
-- 身体 → 壳：App 任务。壳注册 handler `hanaonebot-endpoint`，身体用一次性计划（`runAt`）把它叫起来、从计划的 `lastResult` 取 `{url, token}`。实测 `tasks.create({handlerKey})` 只会造出一条永远 `running` 的任务，handler 一次都不会被叫。
+- 身体 → 壳：App 任务。壳注册 handler `hana-milky-endpoint`，身体用一次性计划（`runAt`）把它叫起来、从计划的 `lastResult` 取 `{url, token}`。实测 `tasks.create({handlerKey})` 只会造出一条永远 `running` 的任务，handler 一次都不会被叫。
 - 身体 → 壳（事件）：写进库里的 `events` 表，壳每两秒取一次，转成系统通知、卡片点与 `appEvents`。落库是为了跨重启不丢——身体重载时“新版本已入库”不该悄悄消失。
 
 ## 开发
@@ -68,7 +68,7 @@ pnpm run check          # 语法/import/manifest 检查 + 构建
 pnpm run test:backfill  # 回填与断口逻辑（离线，打桩上游）
 pnpm run test:download  # 下载器逻辑（离线，打桩文件与网络）
 pnpm run test:source    # 下载源地址拼接与设置兼容（离线，纯字符串）
-pnpm run test:group     # 发群编排（离线，假 sdk 扮 HanaOneBot）
+pnpm run test:group     # 发群编排（离线，假 sdk 扮 HanaMilky）
 pnpm run pack           # 产出 releases/oh-releases-v0.1.0.zip
 pnpm run install:local  # 装进本机宿主
 ```
@@ -168,7 +168,7 @@ CDN 下载失败（5xx、超时、连接被断这类网络问题）时会换下�
 ## 发到群
 
 新版本入库后，按勾选的后缀把安装包传到指定 QQ 群：先是本 App 自己把文件下到本地
-（镜像、续传、sha256 校验都在下载那条路上），再把**本机路径**交给 HanaOneBot 上传。
+（镜像、续传、sha256 校验都在下载那条路上），再把**本机路径**交给 HanaMilky 上传。
 不把 GitHub 直链交给它：它的下载器没有镜像、没有续传，而且入队前会把整份文件读进内存。
 
 为什么分两步、为什么用 `hana_*` 动作：宿主给 App 调本机服务的单次请求上限是 30 秒
@@ -211,7 +211,7 @@ CDN 下载失败（5xx、超时、连接被断这类网络问题）时会换下�
 
 只在这一次真的有文件传上去时才发一串。
 
-依赖另一侧：HanaOneBot 要装着、QQ 要在线，本 App 要拿到 `app/services.call` 授权。
+依赖另一侧：HanaMilky 要装着、QQ 要在线，本 App 要拿到 `app/services.call` 授权。
 这三件缺任何一件，设置页都会直接指出来是哪一件。
 
 ## 设置在哪

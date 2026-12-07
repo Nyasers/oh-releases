@@ -15,7 +15,7 @@
  * ## 三条通道
  *
  * · 壳 → 身体：sdk.runtime.fetch(runtimeId, path)，封在 src/lib/body-client.js。
- * · 身体 → 壳：App 任务。壳注册 handler "hanaonebot-endpoint"，身体用一次性
+ * · 身体 → 壳：App 任务。壳注册 handler "hana-milky-endpoint"，身体用一次性
  *   schedule 叫它，从计划的 lastResult 取协议端入口（见 runtime/body.mjs）。
  * · 身体 → 壳（事件）：身体把事件写进库，这里每两秒取一次，转成通知、卡片点、
  *   appEvents。落库是为了跨重启不丢。
@@ -552,9 +552,9 @@ export default defineApp(async (sdk) => {
     );
 
     /**
-     * 发群这一块的状态：HanaOneBot 在不在、QQ 登录没登录、群列表、当前设置。
+     * 发群这一块的状态：HanaMilky 在不在、QQ 登录没登录、群列表、当前设置。
      *
-     * 设置页和版本详情都读它。没装 HanaOneBot 时 reachable 为假，页面据此说
+     * 设置页和版本详情都读它。没装 HanaMilky 时 reachable 为假，页面据此说
      * 「先去装一个」，而不是把一次失败的服务调用当网络错。
      */
     app.get(

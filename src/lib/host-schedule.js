@@ -16,7 +16,7 @@
 export const HANDLER_POLL = "poll";
 export const HANDLER_BACKFILL = "backfill";
 /** 身体问协议端入口用的 handler。一次性计划，用完即删。 */
-export const HANDLER_ENDPOINT = "hanaonebot-endpoint";
+export const HANDLER_ENDPOINT = "hana-milky-endpoint";
 
 const SCHEDULE_LABEL = "OH Releases 轮询";
 

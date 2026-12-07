@@ -1,7 +1,7 @@
 /**
  * scripts/sim-group.mjs — 离线验证“发到群”的编排（不联网、不连 QQ）。
  *
- * 用一个假 sdk 扮演 HanaOneBot：上传拆成「入队拿 job_id → 轮询」，群消息按顺序
+ * 用一个假 sdk 扮演 HanaMilky：上传拆成「入队拿 job_id → 轮询」，群消息按顺序
  * 记账；库里用真的 SQLite（临时目录），所以顺带验证了状态落库这件事。
  *
  * 覆盖的路径：
@@ -59,7 +59,7 @@ function tempStore() {
 }
 
 /**
- * 假 sdk：扮演 HanaOneBot 的服务端。
+ * 假 sdk：扮演 HanaMilky 的服务端。
  *
  * `plans` 是 jobId → 状态序列，每次 query 取一个，取完之后一直返回最后一个。
  * `startError` 覆盖入队结果（模拟掉线、拒绝）。

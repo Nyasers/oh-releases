@@ -482,7 +482,7 @@ function AssetSuffixRow({ title, hintIdle, hintActive, emptyHint, choices, selec
  * 群号存字符串：QQ 号在 JS 数字精度内也会在某些库/序列化里被改写成科学计数法，
  * 存字符串就不会有“看着是群号、发出去是 9.95e8”这种事。
  */
-function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHanaOneBot }) {
+function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMilky }) {
   const groups = Array.isArray(service?.groups) ? service.groups : [];
   const reachable = service?.service?.reachable === true;
   const online = service?.service?.online === true;
@@ -589,7 +589,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
       const message = service.service?.message ?? service.service?.code ?? "服务调不到";
       return h(
         Notice,
-        { tone: "error", title: "连不上 HanaOneBot" },
+        { tone: "error", title: "连不上 HanaMilky" },
         h(
           "div",
           null,
@@ -597,10 +597,10 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
           h(
             "p",
             null,
-            "要发到群，需要装 HanaOneBot（用它的自研 NTQQ 协议端），并给 oh-releases 授予 app/services.call。",
+            "要发到群，需要装 HanaMilky（用它的自研 NTQQ 协议端），并给 oh-releases 授予 app/services.call。",
           ),
-          onOpenHanaOneBot
-            ? h("div", { className: "or-set-notice__action" }, h(Button, { variant: "secondary", size: "sm", onClick: onOpenHanaOneBot }, "打开 HanaOneBot"))
+          onOpenMilky
+            ? h("div", { className: "or-set-notice__action" }, h(Button, { variant: "secondary", size: "sm", onClick: onOpenMilky }, "打开 HanaMilky"))
             : null,
         ),
       );
@@ -608,21 +608,21 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
     if (!online) {
       return h(Notice, {
         tone: "warn",
-        title: "HanaOneBot 的 QQ 还没登录",
+        title: "HanaMilky 的 QQ 还没登录",
         children: h(
           "div",
           null,
           h("p", null, "服务在，但协议端没上线（当前：" + (service.service?.loginState ?? "未知") + "）。"),
-          h("p", null, "去 HanaOneBot 卡片扫码；没登录前设置能存，但文件传不上去。"),
-          onOpenHanaOneBot
-            ? h("div", { className: "or-set-notice__action" }, h(Button, { variant: "secondary", size: "sm", onClick: onOpenHanaOneBot }, "打开 HanaOneBot"))
+          h("p", null, "去 HanaMilky 卡片扫码；没登录前设置能存，但文件传不上去。"),
+          onOpenMilky
+            ? h("div", { className: "or-set-notice__action" }, h(Button, { variant: "secondary", size: "sm", onClick: onOpenMilky }, "打开 HanaMilky"))
             : null,
         ),
       });
     }
     return h(Notice, {
       tone: "info",
-      title: "已连接 HanaOneBot",
+      title: "已连接 HanaMilky",
       children: h(
         "div",
         { className: "or-set-health" },
@@ -658,7 +658,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenHa
       hint:
         online
           ? "发之前先确认这个群里的人是该收到安装包的。"
-          : "HanaOneBot 上线后才能选群。先到它那边登录，再回来点“刷新”。",
+          : "HanaMilky 上线后才能选群。先到它那边登录，再回来点“刷新”。",
       control: h(Select, {
         options,
         value: currentId,
@@ -753,7 +753,7 @@ export function SettingsPanel({ onSaved, refreshNonce }) {
   const [maxMirrors, setMaxMirrors] = React.useState(4);
   // 发到群：群号 / 群名 / 要传的后缀 / 附带那句话
   const [group, setGroup] = React.useState({ id: "", name: "", folder: "", suffixes: [], announce: true });
-  // HanaOneBot 的服务状态与群列表（直接拿后端探好的结果）
+  // HanaMilky 的服务状态与群列表（直接拿后端探好的结果）
   const [groupService, setGroupService] = React.useState(null);
   const [groupRefreshing, setGroupRefreshing] = React.useState(false);
 
@@ -998,7 +998,7 @@ export function SettingsPanel({ onSaved, refreshNonce }) {
     [saveNow, saveDebounced],
   );
 
-  /** 重新问一遍 HanaOneBot 在不在、群有哪些。 */
+  /** 重新问一遍 HanaMilky 在不在、群有哪些。 */
   const refreshGroups = React.useCallback(async () => {
     setGroupRefreshing(true);
     try {
@@ -1164,7 +1164,7 @@ export function SettingsPanel({ onSaved, refreshNonce }) {
         SettingsSection,
         {
           title: "发到群",
-          description: "新版本出现时，把安装包传到 QQ 群文件，并在群里说一声。走 HanaOneBot 的服务。",
+          description: "新版本出现时，把安装包传到 QQ 群文件，并在群里说一声。走 HanaMilky 的服务。",
         },
         h(GroupSection, {
           group,

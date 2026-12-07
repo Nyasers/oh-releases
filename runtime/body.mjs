@@ -14,7 +14,7 @@
  * ## 与壳的两条通道
  *
  * · 壳 → 身体：sdk.runtime.fetch(runtimeId, path) 打到 runtime/service.mjs 的 HTTP。
- * · 身体 → 壳：App 任务。壳注册 handler "hanaonebot-endpoint"，这里用一次性的
+ * · 身体 → 壳：App 任务。壳注册 handler "hana-milky-endpoint"，这里用一次性的
  *   schedule 把它叫起来，从计划的 lastResult 拿协议端入口。create 不派发 handler
  *   （实测：任务停在 running 且 handler 从不被调用），所以这里用 schedule。
  *
@@ -66,7 +66,7 @@ import {
 } from "../src/lib/upstream.js";
 
 /** 壳注册的协议端入口 handler。改它就是改两边约定的名字。 */
-const ENDPOINT_HANDLER = "hanaonebot-endpoint";
+const ENDPOINT_HANDLER = "hana-milky-endpoint";
 
 /** 协议端入口的复用时长：换端口或重签凭证才会变，十分钟够保守。 */
 const ENDPOINT_TTL_MS = 10 * 60 * 1000;
@@ -217,7 +217,7 @@ export function createBody({ dataDir, downloads, milky }) {
     const created = await tasks.schedule({
       handlerKey: ENDPOINT_HANDLER,
       scope: "app",
-      label: "HanaOneBot 入口",
+      label: "HanaMilky 入口",
       payload: {},
       runAt: Date.now() + 50,
     });
@@ -1652,9 +1652,9 @@ export function createBody({ dataDir, downloads, milky }) {
     },
 
     /**
-     * 发群这一块的状态：HanaOneBot 在不在、QQ 登录没登录、群列表、当前设置。
+     * 发群这一块的状态：HanaMilky 在不在、QQ 登录没登录、群列表、当前设置。
      *
-     * 没装 HanaOneBot 时 reachable 为假，页面据此说「先去装一个」，而不是把一次
+     * 没装 HanaMilky 时 reachable 为假，页面据此说「先去装一个」，而不是把一次
      * 失败的服务调用当网络错。
      */
     async "GET /group"({ query }) {

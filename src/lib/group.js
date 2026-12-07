@@ -2,7 +2,7 @@
  * src/lib/group.js — 与协议端打交道的那一层。
  *
  * 传输走 Milky：动作是 `POST <url>/api/<api>`，参数直接当 JSON body 发，带 Bearer。
- * 服务 `app:hanaonebot/call` 只用来问一次入口（`method: "endpoint"`），
+ * 服务 `app:hana-milky/call` 只用来问一次入口（`method: "endpoint"`），
  * 不再经它搬动作。
  *
  * 为什么动作要经身体：协议端动作是出站请求，而 App 主进程（壳）的出站受宿主
@@ -11,7 +11,7 @@
  * 问结果。
  *
  * 失败一律翻成 `{ ok:false, code, message }`，不把异常抛给上层：
- * "没装 HanaOneBot"、"没授权"、"QQ 没登录"、"群里没权限" 这几种要分开说，
+ * "没装 HanaMilky"、"没授权"、"QQ 没登录"、"群里没权限" 这几种要分开说，
  * 页面上才好给对应的下一步。
  */
 import fs from "node:fs";
@@ -60,7 +60,7 @@ async function queryMilky(sdk, jobId) {
 }
 
 /** 只用来拿入口；真正的动作不走它。 */
-export const SERVICE = "app:hanaonebot/call";
+export const SERVICE = "app:hana-milky/call";
 
 /**
  * 这一层用到的 Milky 动作名。
@@ -100,7 +100,7 @@ async function request(sdk, payload, timeoutMs) {
  */
 function unwrap(reply) {
   if (!reply || typeof reply !== "object") {
-    return { ok: false, code: "BAD_REPLY", message: "HanaOneBot 返回了非对象结果" };
+    return { ok: false, code: "BAD_REPLY", message: "HanaMilky 返回了非对象结果" };
   }
   if (reply.__busError) {
     return { ok: false, code: reply.code, message: reply.message };
@@ -109,7 +109,7 @@ function unwrap(reply) {
     return {
       ok: false,
       code: reply.error === "daemon_unavailable" ? "PROTOCOL_UNAVAILABLE" : String(reply.error ?? "SERVICE_FAILED"),
-      message: String(reply.message ?? reply.error ?? "HanaOneBot 调用失败"),
+      message: String(reply.message ?? reply.error ?? "HanaMilky 调用失败"),
     };
   }
   if (reply.status === "ok") {
@@ -208,7 +208,7 @@ async function waitJob(sdk, jobId, timeoutMs) {
 }
 
 /**
- * 问一次 HanaOneBot 在不在、QQ 登没登录。
+ * 问一次 HanaMilky 在不在、QQ 登没登录。
  *
  * 三种结果合成一个对象，让页面一次说清状态：
  *   { reachable:false, code, message }              —— 服务调不通
