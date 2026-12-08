@@ -705,8 +705,10 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMi
 
 // ---------------------------------------------------------------- 面板
 
-export function SettingsPanel({ onSaved, refreshNonce }) {
-  const [loading, setLoading] = React.useState(true);
+export function SettingsPanel({ onSaved, refreshNonce, initialSettings }) {
+  const [loading, setLoading] = React.useState(!initialSettings);
+  // 快照里的设置只填一次，之后以保存结果与重载为准。
+  const seededRef = React.useRef(false);
   const [loadError, setLoadError] = React.useState(null);
 
   const [downloadPath, setDownloadPath] = React.useState("");
@@ -796,9 +798,17 @@ export function SettingsPanel({ onSaved, refreshNonce }) {
   }, [applyServerSettings]);
 
   React.useEffect(() => {
+    // 快照里已经带了设置主体（身体连上就推），先用它把表单填上；
+    // settings.get 只补快照没有的那几样：附选项、镜像上限、协议端探测。
+    if (seededRef.current || !initialSettings) return;
+    seededRef.current = true;
+    applyServerSettings({ settings: initialSettings });
+    setLoading(false);
+  }, [initialSettings, applyServerSettings]);
+
+  React.useEffect(() => {
     load();
   }, [load]);
-
   // 顶栏「刷新」按当前视图生效：设置页挂在这里时，nonce 一变就软重载一次，
   // 不切回整页的「正在读取设置…」。
   const refreshMark = React.useRef(refreshNonce);

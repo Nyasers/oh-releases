@@ -705,15 +705,6 @@ function ReleasesCard() {
   }, []);
 
   /**
-   * 冷启动只自动发起一次回填。
-   *
-   * 用 ref 而不是 state：发起动作会改 state，而 state 进依赖数组就会重启 effect，
-   * 每一轮都多排一个定时器。后端自己也会去重（已在跑就返回 started:false），
-   * 但这个门让页面这边也不会反复发请求。
-   */
-  const coldStartRef = React.useRef(false);
-
-  /**
    * 列表、选中位置与“库里最新版本数”的最新值。
    *
    * mergeList 与哨兵轮询都靠它们判断“哪一条是新的、当前停在哪一版、库变了没有”，
@@ -1012,19 +1003,9 @@ function ReleasesCard() {
       if (state?.backfill?.state === "running") armFallback();
     };
 
-    // 同一个页面生命周期内只起一次回填，避免重渲染反复打这个接口。
-    // 回填期间的新条目由事件推过来；定时器只当兵底，所以起回填后不马上开始转。
-    if (!coldStartRef.current) {
-      coldStartRef.current = true;
-      call("backfill.start")
-        .then(() => armFallback())
-        .catch((err) => {
-          setNotice("获取历史版本失败：" + err.message, "warn");
-          stopped = true;
-        });
-    } else {
-      settle();
-    }
+    // 回填是身体开机自己跑的（boot 里 startBackfillJob），页面只负责把尾巴补齐。
+    // 事件通道也靠不住时，定时器才会自己上路。
+    settle();
 
     return () => {
       cancelled = true;
@@ -1592,6 +1573,7 @@ function ReleasesCard() {
         { className: "or-set-view" },
         h(SettingsPanel, {
           key: "settings-" + refreshNonce,
+          initialSettings: appState?.settings ?? null,
           onSaved: () => loadState().catch(() => {}),
           refreshNonce,
         }),

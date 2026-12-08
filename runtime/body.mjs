@@ -1437,6 +1437,7 @@ export function createBody({ dataDir, downloads, milky }) {
         mirrors: settings.mirrors,
         group: settings.group,
         groupEnabled: groupUploadEnabled(settings),
+        limits: { minIntervalSec: MIN_INTERVAL_SEC, maxIntervalSec: MAX_INTERVAL_SEC },
       },
       downloadPath: downloadsDir(),
       // 竞速结果：哪组候选、谁胜出、样本带宽。页面不展示，排错时用得上。
@@ -1997,6 +1998,17 @@ export function createBody({ dataDir, downloads, milky }) {
         " 个版本，回填状态 " +
         store.getBackfillState(),
     );
+
+    // 历史还没补完（首次安装，或上一次回填被重载打断）：开机自己接着补。
+    // 页面不再发 backfill.start，这件事本来就是后端的活。
+    if (store.getBackfillState() !== 1) {
+      void startBackfillJob({ startTag: null, source: "boot" })
+        .then((started) => {
+          if (started?.started) logInfo("oh-releases 开机补历史：从 " + (started.startTag ?? "最近") + " 往前");
+          else if (started?.ok === false) logWarn("开机补历史没起来：" + started.message);
+        })
+        .catch((error) => logWarn("开机补历史失败：" + messageOf(error)));
+    }
   }
 
   return {
