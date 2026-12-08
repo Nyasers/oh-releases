@@ -808,7 +808,8 @@ export function SettingsPanel({ onSaved, refreshNonce, initialPayload }) {
   /** 只探测协议端与群列表：快照里带不了这个（它要联网）。 */
   const probeGroup = React.useCallback(async () => {
     try {
-      const payload = await request("group.info", { refresh: 1 });
+      // 不强制重探：身体那边有 60 秒缓存，打开设置页不必再压一次协议端。
+      const payload = await request("group.info");
       setGroupService(payload);
     } catch (error) {
       setGroupService({

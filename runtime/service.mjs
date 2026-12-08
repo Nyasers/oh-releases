@@ -121,44 +121,44 @@ io.on("connection", async (socket) => {
   socket.emit("snapshot", await body.snapshot());
 
   /**
-   * 上行：一条命令，结果按事件推回去。
+   * 上行：一条消息只有一对键值，键就是命令名，值是参数。
    *
-   * 成功走 ops 表里的 `emits`（与主动推送同一套处理，到两次也不会出问题）；
-   * 没登记 emits 的动作（起下载、发群、改连接池这类）就用命令名当事件名。
-   * 失败一律 `command.failed`。
+   * 这样不必约定 `cmd` 与 `params` 两个字段：没登记的键直接回“没有这个命令”。
+   * 结果按事件推回去（ops 表的 `emits`，没登记用命令名），失败一律 `command.failed`。
    */
   socket.on("cmd", async (message) => {
-    const cmd = String(message?.cmd ?? "");
-    const params = message?.params ?? null;
-    const failWith = (code, text) => {
-      socket.emit("command.failed", { cmd, error: { code, message: text } });
-    };
+    const entries = message && typeof message === "object" ? Object.entries(message) : [];
+    for (const [cmd, params] of entries) {
+      const failWith = (code, text) => {
+        socket.emit("command.failed", { cmd, error: { code, message: text } });
+      };
 
-    const call = resolveOp(cmd, params);
-    if (call.error) {
-      failWith(call.error, call.message);
-      return;
-    }
-
-    try {
-      const out = await body.dispatch({
-        method: call.method,
-        path: call.path,
-        query: call.query,
-        body: call.body,
-      });
-      const payload = out?.payload ?? null;
-      const status = Number(out?.status) || 200;
-      if (status >= 400 || payload?.ok === false) {
-        const error = payload?.error ?? { code: "CMD_FAILED", message: "命令失败" };
-        failWith(error.code ?? "CMD_FAILED", error.message ?? "命令失败");
-        return;
+      const call = resolveOp(cmd, params);
+      if (call.error) {
+        failWith(call.error, call.message);
+        continue;
       }
-      // 回执与主动推送走同一条通路：有 emits 的用语义事件名，其余用命令名。
-      const data = payload && typeof payload === "object" ? payload : {};
-      socket.emit(call.emits ?? cmd, { ...call.echo, ...data });
-    } catch (error) {
-      failWith("CMD_FAILED", String(error?.message ?? error));
+
+      try {
+        const out = await body.dispatch({
+          method: call.method,
+          path: call.path,
+          query: call.query,
+          body: call.body,
+        });
+        const payload = out?.payload ?? null;
+        const status = Number(out?.status) || 200;
+        if (status >= 400 || payload?.ok === false) {
+          const error = payload?.error ?? { code: "CMD_FAILED", message: "命令失败" };
+          failWith(error.code ?? "CMD_FAILED", error.message ?? "命令失败");
+          continue;
+        }
+        // 回执与主动推送走同一条通路：有 emits 的用语义事件名，其余用命令名。
+        const data = payload && typeof payload === "object" ? payload : {};
+        socket.emit(call.emits ?? cmd, { ...call.echo, ...data });
+      } catch (error) {
+        failWith("CMD_FAILED", String(error?.message ?? error));
+      }
     }
   });
 

@@ -168,7 +168,7 @@ export async function request(cmd, params, timeoutMs = 30000) {
         finish(reject, error);
       }),
     );
-    socket.emit("cmd", { cmd, params: params ?? null });
+    socket.emit("cmd", { [String(cmd)]: params ?? {} });
   });
 }
 
