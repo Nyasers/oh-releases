@@ -511,6 +511,12 @@ async function main() {
       JSON.stringify([firstCard.title, firstCard.preview]),
     );
     check(
+      "有补充说明就连同正文一起列",
+      (firstCard.messages ?? []).length === 3 &&
+        String(firstCard.messages[2]?.segments?.[0]?.data?.text ?? "").startsWith("· "),
+      JSON.stringify((firstCard.messages ?? []).map((msg) => String(msg.segments?.[0]?.data?.text ?? "").slice(0, 16))),
+    );
+    check(
       "小卡展开才有描述",
       firstCard.messages?.[0]?.segments?.[0]?.data?.text === "草稿保留" &&
         firstCard.messages?.[1]?.segments?.[0]?.data?.text === "草稿附件跨重启保留。",

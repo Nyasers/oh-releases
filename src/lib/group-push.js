@@ -178,19 +178,24 @@ function cardNode({ messages, title, preview, summary, name, uin, at }) {
 /**
  * 一条变更 → 一张小卡。
  *
- * 卡面是标题与一行类型标签（重要的跟在后面写成“新功能 (重要)”），展开后才是标题与描述。
- * 只在两端标出来：大部分变更都是中间档，逐条挂一个没用的徽标只是噪声。
+ * 卡面是标题与一行类型标签（重要的跟在后面写成“新功能 (重要)”），展开后是标题、正文，
+ * 有补充说明再跟上（卡片页里那个折叠块）。只在两端标重要性：大部分变更都是中间档，
+ * 逐条挂一个没用的徽标只是噪声。
  */
 function changeCardNode(item, { name, uin, at }) {
   const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
   const title = pickZh(item.title) || kindLabel;
   const brief = clampText(pickZh(item.summary), ITEM_DETAIL_MAX);
   const importance = typeof item.importance === "string" ? item.importance : "";
-  // 只在两端标出来：绝大多数变更都是中间档，逐条挂个徽标只是噪声。
   const tag = importance === "high" ? kindLabel + " (重要)" : importance === "low" ? kindLabel + " (次要)" : kindLabel;
+  const details = (Array.isArray(item.details) ? item.details : []).map((detail) => pickZh(detail)).filter(Boolean);
   const preview = [tag];
   const messages = [cardMessage([{ type: "text", data: { text: title } }], { name, uin, at })];
   if (brief) messages.push(cardMessage([{ type: "text", data: { text: brief } }], { name, uin, at }));
+  if (details.length) {
+    const text = clampText(details.map((detail) => "· " + detail).join("\n"), ITEM_DETAIL_MAX);
+    messages.push(cardMessage([{ type: "text", data: { text } }], { name, uin, at }));
+  }
   return cardNode({ messages, title, preview, name, uin, at });
 }
 
@@ -201,7 +206,10 @@ function changeClusterNode(items, { name, uin, at, news }) {
     const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
     const title = pickZh(item.title);
     const desc = pickZh(item.summary);
-    return ["[" + kindLabel + "]" + (title ? " " + title : ""), desc].filter(Boolean).join("\n");
+    const details = (Array.isArray(item.details) ? item.details : []).map((detail) => pickZh(detail)).filter(Boolean);
+    return ["[" + kindLabel + "]" + (title ? " " + title : ""), desc, ...details.map((detail) => "· " + detail)]
+      .filter(Boolean)
+      .join("\n");
   });
   return {
     name,
@@ -278,7 +286,7 @@ function fileCardNode(file, { name, uin, at, version }) {
   });
 }
 
-/** 变更整组退成普通消息时的文字：一条一段，类型与标题在前，描述在后。 */
+/** 变更整组退成普通消息时的文字：一条一段，类型与标题在前，正文与补充说明在后。 */
 function changeListText(changes) {
   return changes
     .map((text) => String(text ?? "").trim())
