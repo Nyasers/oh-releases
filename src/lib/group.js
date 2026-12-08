@@ -464,16 +464,13 @@ export async function sendGroupText(sdk, groupId, text) {
 }
 
 /**
- * 在群里发一条合并转发。
+ * 内部节点 → Milky 的合并转发消息。
  *
- * 节点只给 text，名字用分节标签（桌面端显示它，手机端仍显示机器人昵称）；uin
- * 必须是机器人自己的真号——转发节点的发送者得是个正数，也只能是它本人。
+ * text 节点包成 text 段；带 segments 的原样带走。文件段与嵌套的 forward 段都是
+ * 从这条路上来的，所以嵌一层聊天记录不必另写一份构造代码。
  */
-export async function sendGroupForward(sdk, groupId, nodes, preview) {
-  const list = Array.isArray(nodes) ? nodes : [];
-  if (list.length === 0) return { ok: true, skipped: true };
-  // Milky 的节点字段：user_id / sender_name / segments
-  const messages = list.map((node) => ({
+export function toMilkyMessages(nodes) {
+  return (Array.isArray(nodes) ? nodes : []).map((node) => ({
     user_id: Number(node.uin),
     sender_name: String(node.name ?? "").slice(0, 40) || "HanaAgent",
     ...(Number.isFinite(node.time) && node.time > 0 ? { time: node.time } : {}),
@@ -482,6 +479,18 @@ export async function sendGroupForward(sdk, groupId, nodes, preview) {
         ? node.segments
         : [{ type: "text", data: { text: String(node.text ?? "") } }],
   }));
+}
+
+/**
+ * 在群里发一条合并转发。
+ *
+ * 节点只给 text，名字用分节标签（桌面端显示它，手机端仍显示机器人昵称）；uin
+ * 必须是机器人自己的真号——转发节点的发送者得是个正数，也只能是它本人。
+ */
+export async function sendGroupForward(sdk, groupId, nodes, preview) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  if (list.length === 0) return { ok: true, skipped: true };
+  const messages = toMilkyMessages(list);
   const data = { messages };
   // 卡片外观：标题行、预览行、底部那句。不给就由协议端从节点自己抽。
   if (preview && typeof preview === "object") {

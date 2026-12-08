@@ -663,7 +663,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMi
     }),
     h(SettingsRow, {
       label: "发送更新内容",
-      hint: group.announce ? "文件传完后在群里发一条合并转发：本版摘要、每条变更、传上去的文件。" : "只传文件，不在群里发消息。",
+      hint: group.announce ? "文件传完后在群里发一条合并转发：传上去的文件，外加一份内嵌的更新摘要。" : "只传文件，不在群里发消息。",
       control: h(Switch, {
         checked: group.announce !== false,
         onChange: (next) => onPatch({ announce: next }),
@@ -672,7 +672,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMi
     }),
     h(SettingsRow, {
       label: "手动发一次",
-      hint: pushNote ?? "把最新一版单独发一张卡：摘要卡只发内容，文件卡补齐文件后发、带 SHA256SUMS。",
+      hint: pushNote ?? "把最新一版单独发一张卡：摘要卡只发内容；文件卡等文件补齐后发，带 SHA256SUMS 与内嵌的更新摘要。",
       control: h(
         "div",
         { style: { display: "flex", gap: "8px" } },

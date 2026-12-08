@@ -28,7 +28,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createGroupPusher, sweepStaleUploads } from "../src/lib/group-push.js";
+import { buildFileNodes, createGroupPusher, sweepStaleUploads } from "../src/lib/group-push.js";
 import { defaultSettings } from "../src/lib/settings.js";
 import { openStore } from "../src/lib/store.js";
 
@@ -332,6 +332,14 @@ function fileSegmentsOf(call) {
   );
 }
 
+/** 一条转发里的嵌套转发段（文件卡里那份更新摘要）。 */
+function nestedForwardsOf(call) {
+  const nodes = call?.params?.message?.[0]?.data?.messages ?? [];
+  return nodes.flatMap((node) =>
+    (Array.isArray(node.segments) ? node.segments : []).filter((seg) => seg.type === "forward"),
+  );
+}
+
 async function scenario(name, fn) {
   console.log("\n" + name);
   const ctx = tempStore();
@@ -432,6 +440,27 @@ async function main() {
       JSON.stringify(texts.slice(-2)),
     );
     check("文件卡带 SHA256SUMS", sumsText.startsWith("SHA256SUMS"), sumsText.slice(0, 40));
+
+    // 更新摘要进了文件卡：只嵌一层，内容与摘要卡一致。
+    const nested = nestedForwardsOf(filesCard);
+    check("文件卡里嵌一条更新摘要", nested.length === 1, JSON.stringify(nested.length));
+    const innerNodes = nested[0]?.data?.messages ?? [];
+    const innerTexts = innerNodes.map((node) => node.segments?.[0]?.data?.text ?? "");
+    check(
+      "内层与摘要卡同一份内容",
+      innerTexts[0] === "修了三处崩溃，换了新图标。" && innerTexts[innerTexts.length - 1].startsWith("完整更新日志："),
+      JSON.stringify(innerTexts),
+    );
+    check(
+      "内层节点作者也是机器人自己",
+      innerNodes.length > 0 && innerNodes.every((node) => node.user_id === 1161722058),
+      JSON.stringify(innerNodes.map((node) => node.user_id)),
+    );
+    check(
+      "只嵌一层",
+      innerNodes.every((node) => (node.segments ?? []).every((seg) => seg.type !== "forward")),
+      JSON.stringify(innerNodes.map((node) => (node.segments ?? []).map((seg) => seg.type))),
+    );
     check("没有 Assets 标题条", !texts.some((text) => text.startsWith("【Assets")), JSON.stringify(texts));
 
     const lastUploadJob = sdk.calls.map((call) => call.api).lastIndexOf("hana.get_upload_job");
@@ -963,7 +992,32 @@ async function main() {
       JSON.stringify(preview.preview) === JSON.stringify(["Linux-amd64.deb (355.6 MB)"]),
       JSON.stringify(preview.preview),
     );
-    check("底部写文件数", preview.summary === "查看 1 个文件", String(preview.summary));
+    check("底部写文件数", preview.summary === "查看 1 个文件（附更新摘要）", String(preview.summary));
+  });
+
+  await scenario("18. 嵌套发不出去时摘要还能退成正文", async () => {
+    const nodes = buildFileNodes({
+      publishedAt: "2026-11-07T09:15:00.000Z",
+      files: [{ name: "a.exe", size: 1024, file_id: "FILE-a", md5: "d".repeat(32), sha256: "e".repeat(64) }],
+      senderName: "NeNeko",
+      senderUin: 1161722058,
+      summaryNodes: [
+        { name: "NeNeko", uin: 1161722058, text: "修了三处崩溃。" },
+        { name: "NeNeko", uin: 1161722058, text: "[修复] 崩溃\n启动不再闪退。" },
+      ],
+    });
+    const nestedNode = nodes.find((node) => (node.segments ?? []).some((seg) => seg.type === "forward"));
+    check("嵌套节点带得下正文", nestedNode?.text === "修了三处崩溃。\n\n[修复] 崩溃\n启动不再闪退。", String(nestedNode?.text));
+    check(
+      "嵌套的是整份摘要",
+      (nestedNode?.segments?.[0]?.data?.messages ?? []).length === 2,
+      JSON.stringify(nestedNode?.segments?.[0]?.data?.messages),
+    );
+    check(
+      "摘要排在文件之后、校验之前",
+      nodes.indexOf(nestedNode) === 1 && String(nodes[nodes.length - 1]?.text ?? "").startsWith("SHA256SUMS"),
+      JSON.stringify(nodes.map((node) => (node.text ?? "file").slice(0, 12))),
+    );
   });
 
   console.log("");

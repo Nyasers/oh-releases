@@ -26,6 +26,7 @@ import {
   sendGroupForward,
   sendGroupText,
   startUpload,
+  toMilkyMessages,
   uploadJob,
 } from "./group.js";
 
@@ -217,13 +218,17 @@ export function buildSummaryNodes({
 }
 
 /**
- * 文件卡：只放安装包本体。
+ * 文件卡：安装包本体，末尾附一份更新摘要。
  *
  * 有 file_id 与 md5 的，节点里放文件段（合并转发里就是可点开下载的文件条目）；
  * 段里只引用群里那一份，不重传。缺这两样的退回纯文字，写明名字、大小与它在群文件里。
- * SHA256SUMS 单独一条节点，负责核对；摘要与变更不在这里重复，那是摘要卡的事。
+ * SHA256SUMS 单独一条节点，负责核对。
+ *
+ * summaryNodes 是摘要卡那份节点：这里不铺开，而是整份嵌成一条聊天记录。群里只看到
+ * 一张卡，先挑文件，想看改了什么再点开那一层。节点同时带 text，嵌套发不出去退成
+ * 普通消息时仍有内容。
  */
-export function buildFileNodes({ publishedAt, files, senderName, senderUin }) {
+export function buildFileNodes({ publishedAt, files, senderName, senderUin, summaryNodes }) {
   const uin = Number(senderUin) || 0;
   const name = String(senderName ?? "HanaAgent").slice(0, 40);
   const nodes = [];
@@ -252,6 +257,21 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin }) {
     lines.push("已传到群文件");
     if (file.sha256) lines.push("sha256 " + file.sha256);
     nodes.push({ name, uin, ...at, text: clampText(lines.join("\n"), NODE_TEXT_MAX) });
+  }
+  // 摘要：内容与摘要卡完全一致，只是换了一层聊天记录。
+  const inner = Array.isArray(summaryNodes) ? summaryNodes.filter((node) => node && (node.text || node.segments)) : [];
+  if (inner.length) {
+    const flat = inner
+      .map((node) => String(node.text ?? ""))
+      .filter(Boolean)
+      .join("\n\n");
+    nodes.push({
+      name,
+      uin,
+      ...at,
+      text: clampText(flat, NODE_TEXT_MAX),
+      segments: [{ type: "forward", data: { messages: toMilkyMessages(inner) } }],
+    });
   }
   // CHECKSUMS：把 SHA256SUMS 一并带上。文件条目负责下载，这一节负责核对。
   const sums = uploaded
@@ -773,14 +793,30 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
   }
 
   /**
-   * 在群里讲一遍新版。
-   *
-   * 一条合并转发：标题与摘要、各类变更、最后是 Assets（只列真传上去的那几份）。
-   * 传得上的文件放文件本体，合并转发里就是可点开下载的条目；带不上 file_id/md5 的退回纯文字。
-   * 作者就是机器人自己，不去编造昵称。
-   *
-   * 拿不到自己的 uin、或转发被拒时退成普通消息，不让这一轮悄无声息。
+   * 这一版的摘要节点：一句概括、一条变更一个节点、最后是 Release 链接。
+   * 摘要卡整份发它，文件卡把它嵌成一条聊天记录。
    */
+  async function summaryNodesFor(version, self) {
+    const detail = store.getVersion(version.tag);
+    const digest = detail?.digest ?? {};
+    const items = Array.isArray(version.items)
+      ? version.items
+      : Array.isArray(digest.items)
+        ? digest.items
+        : [];
+    const releaseAt = store.getState("release_at:" + version.tag, null);
+    const who = self ?? (await resolveSelf());
+    return buildSummaryNodes({
+      tag: version.tag,
+      version: typeof version.version === "string" ? version.version : null,
+      publishedAt: releaseAt ?? digest.generatedAt ?? null,
+      summary: version.summary?.zh ?? digest.summary?.zh ?? "",
+      items,
+      senderName: who.nickname,
+      senderUin: who.uin,
+    });
+  }
+
   /**
    * 摘要卡：这一版改了什么。检测到更新就先发它，不等人把文件传完。
    *
@@ -805,15 +841,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     // 发布时间取自 GitHub Release（poll 时从 atom 记下的 release_at）；取不到才退回 digest 生成时间。
     const releaseAt = store.getState("release_at:" + version.tag, null);
     const self = await resolveSelf();
-    const nodes = buildSummaryNodes({
-      tag: version.tag,
-      version: typeof version.version === "string" ? version.version : null,
-      publishedAt: releaseAt ?? digest.generatedAt ?? null,
-      summary: version.summary?.zh ?? digest.summary?.zh ?? "",
-      items,
-      senderName: self.nickname,
-      senderUin: self.uin,
-    });
+    const nodes = await summaryNodesFor(version, self);
     if (!nodes.length) return null;
 
     const label = typeof version.version === "string" ? version.version : version.tag;
@@ -852,7 +880,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
   }
 
   /**
-   * 文件卡：这一版的安装包。传完了再发，文件条目可点开下载，末尾附 SHA256SUMS。
+   * 文件卡：这一版的安装包。传完了再发，文件条目可点开下载，末尾附一份更新摘要与 SHA256SUMS。
    *
    * 清单以群文件列表为准：这一轮可能一份没传（早就传过），也可能部分失败。
    * 跳过的那份从列表拿 file_id，md5 没有就本地算，仍然进文件条目。
@@ -895,11 +923,13 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
 
     const releaseAt = store.getState("release_at:" + version.tag, null);
     const self = await resolveSelf();
+    const summaryNodes = await summaryNodesFor(version, self);
     const nodes = buildFileNodes({
       publishedAt: releaseAt ?? digest.generatedAt ?? null,
       files: uploaded,
       senderName: self.nickname,
       senderUin: self.uin,
+      summaryNodes,
     });
     if (!nodes.length) return null;
 
@@ -920,7 +950,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     const preview = {
       source: "HanaAgent " + label,
       news: previewNews,
-      summary: "查看 " + uploaded.length + " 个文件",
+      summary: "查看 " + uploaded.length + " 个文件" + (summaryNodes.length > 0 ? "（附更新摘要）" : ""),
     };
 
     if (self.uin > 0) {
