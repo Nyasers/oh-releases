@@ -1,7 +1,7 @@
 /**
  * src/lib/group.js — 与协议端打交道的那一层。
  *
- * 传输走 Milky：动作是 `POST <url>/api/<api>`，参数直接当 JSON body 发，带 Bearer。
+ * 传输走 Milky：动作是 `POST <url>/api/<api>`，参数直接当 JSON body 发，带 x-hana-milky-session。
  * 服务 `app:hana-milky/call` 只用来问一次入口（`method: "endpoint"`），
  * 不再经它搬动作。
  *

@@ -62,7 +62,7 @@ export function createMilky({ onUpstreamTrouble } = {}) {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            ...(job.upstreamToken ? { authorization: `Bearer ${job.upstreamToken}` } : {}),
+            ...(job.upstreamToken ? { "x-hana-milky-session": job.upstreamToken } : {}),
           },
           body: JSON.stringify(params ?? {}),
           signal: AbortSignal.timeout(Number(timeoutMs) || DEFAULT_TIMEOUT_MS),
@@ -103,7 +103,7 @@ export function createMilky({ onUpstreamTrouble } = {}) {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            ...(upstreamToken ? { authorization: `Bearer ${upstreamToken}` } : {}),
+            ...(upstreamToken ? { "x-hana-milky-session": upstreamToken } : {}),
           },
           body: "{}",
           signal: AbortSignal.timeout(4000),
