@@ -301,43 +301,74 @@ function forwardsOf(sdk) {
   return sdk.calls.filter((call) => call.api === "send_group_message" && call.params.message?.[0]?.type === "forward");
 }
 
-/** 一条转发的所有文本节点。 */
+/** 一条转发里的所有节点。 */
+function nodesOf(call) {
+  return call?.params?.message?.[0]?.data?.messages ?? [];
+}
+
+/** 一条转发的所有文本节点（只取顶层节点的文本段）。 */
 function textsOf(call) {
-  const nodes = call?.params?.message?.[0]?.data?.messages ?? [];
-  return nodes
+  return nodesOf(call)
     .map((node) => (Array.isArray(node.segments) ? node.segments.find((seg) => seg.type === "text")?.data?.text : null))
     .filter((text) => typeof text === "string");
 }
 
-/** 摘要卡：带「完整更新日志」链接的那张。 */
-function summaryCardOf(sdk) {
-  return forwardsOf(sdk).find((call) => textsOf(call).some((text) => text.includes("完整更新日志："))) ?? null;
+/** 递归收集一条转发里所有文本：文件卡的文字藏在小卡里。 */
+function allTextsOf(call) {
+  const out = [];
+  const walk = (segments) => {
+    for (const seg of Array.isArray(segments) ? segments : []) {
+      if (seg.type === "text" && typeof seg.data?.text === "string") out.push(seg.data.text);
+      if (seg.type === "forward") for (const message of seg.data?.messages ?? []) walk(message.segments);
+    }
+  };
+  for (const node of nodesOf(call)) walk(node.segments);
+  return out;
 }
 
-/** 文件卡：带文件段的，或退回纯文字时带“已传到群文件”的那张。 */
-function filesCardOf(sdk) {
+/** 摘要卡：带「完整更新日志」链接、且没有任何嵌套的那张。 */
+function summaryCardOf(sdk) {
   return (
     forwardsOf(sdk).find(
-      (call) =>
-        textsOf(call).some((text) => text.includes("已传到群文件")) || fileSegmentsOf(call).length > 0,
+      (call) => textsOf(call).some((text) => text.includes("完整更新日志：")) && nestedForwardsOf(call).length === 0,
     ) ?? null
   );
 }
 
-/** 一条转发里的所有文件段。 */
-function fileSegmentsOf(call) {
-  const nodes = call?.params?.message?.[0]?.data?.messages ?? [];
-  return nodes.flatMap((node) =>
-    (Array.isArray(node.segments) ? node.segments : []).filter((seg) => seg.type === "file"),
+/** 文件卡（汇总卡）：带嵌套、且里面能找到文件段或“已传到群文件”的那张。 */
+function filesCardOf(sdk) {
+  return (
+    forwardsOf(sdk).find(
+      (call) =>
+        nestedForwardsOf(call).length > 0 &&
+        (allTextsOf(call).some((text) => text.includes("已传到群文件")) || fileSegmentsOf(call).length > 0),
+    ) ?? null
   );
 }
 
-/** 一条转发里的嵌套转发段（文件卡里那份更新摘要）。 */
+/** 一条转发里递归找到的所有文件段。 */
+function fileSegmentsOf(call) {
+  const out = [];
+  const walk = (segments) => {
+    for (const seg of Array.isArray(segments) ? segments : []) {
+      if (seg.type === "file") out.push(seg);
+      else if (seg.type === "forward") for (const message of seg.data?.messages ?? []) walk(message.segments);
+    }
+  };
+  for (const node of nodesOf(call)) walk(node.segments);
+  return out;
+}
+
+/** 顶层节点里的嵌套转发段（汇总卡的变更、文件两条总卡）。 */
 function nestedForwardsOf(call) {
-  const nodes = call?.params?.message?.[0]?.data?.messages ?? [];
-  return nodes.flatMap((node) =>
+  return nodesOf(call).flatMap((node) =>
     (Array.isArray(node.segments) ? node.segments : []).filter((seg) => seg.type === "forward"),
   );
+}
+
+/** 一张小卡里第 index 条消息的文本段内容。 */
+function cardTextOf(seg, index = 0) {
+  return seg?.data?.messages?.[index]?.segments?.[0]?.data?.text ?? null;
 }
 
 async function scenario(name, fn) {
@@ -385,7 +416,7 @@ async function main() {
       JSON.stringify(filesPreview.preview) === JSON.stringify(["共 3 项更新", "上传了 2 个文件"]),
       JSON.stringify(filesPreview.preview),
     );
-    check("汇总卡底部写两样都有", filesPreview.summary === "查看文件与更新摘要", String(filesPreview.summary));
+    check("汇总卡底部写两样都有", filesPreview.summary === "查看变更与文件", String(filesPreview.summary));
     check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
     const nodes = forward?.params?.message?.[0]?.data?.messages ?? [];
     const texts = nodes.map((node) => node.segments[0].data.text);
@@ -408,7 +439,6 @@ async function main() {
     check("顺序照 digest 来", texts[3] === "[修复] 三处崩溃\n修了三处崩溃。", JSON.stringify(texts[3]));
 
     const filesTexts = textsOf(filesCard);
-    const sumsText = filesTexts.find((text) => text.startsWith("SHA256SUMS")) ?? "";
     const fileSegments = fileSegmentsOf(filesCard);
     check("每份文件一个文件段", fileSegments.length === 2, JSON.stringify(fileSegments));
     check(
@@ -427,12 +457,6 @@ async function main() {
       !filesTexts.some((text) => text.includes("已传到群文件")),
       JSON.stringify(filesTexts),
     );
-    check(
-      "Assets 按 SHA256SUMS 的格式一条一份",
-      sumsText.includes("a".repeat(64) + "  HanaAgent-Setup-1.2.3.exe") &&
-        sumsText.includes("b".repeat(64) + "  HanaAgent-1.2.3-macOS-arm64.zip"),
-      sumsText,
-    );
     check("不写文件大小", !texts.some((text) => /\d+(\.\d+)? ?(MB|GB|KB)/.test(text)), JSON.stringify(texts));
     check("没传的 latest.yml 不出现", !texts.some((text) => text.includes("latest.yml")), JSON.stringify(texts));
     check(
@@ -440,27 +464,76 @@ async function main() {
       texts[texts.length - 1] === "完整更新日志：\nhttps://github.com/liliMozi/openhanako/releases/tag/v1.2.3",
       JSON.stringify(texts.slice(-2)),
     );
-    check("文件卡带 SHA256SUMS", sumsText.startsWith("SHA256SUMS"), sumsText.slice(0, 40));
 
-    // 更新摘要进了文件卡：只嵌一层，内容与摘要卡一致。
+    // 顶层固定四条：摘要、变更、文件、链接。变更细则全收在第二条里。
+    const cardNodes = nodesOf(filesCard);
+    check("汇总卡顶层四条节点", cardNodes.length === 4, JSON.stringify(cardNodes.length));
+    check(
+      "第一条是摘要",
+      String(cardNodes[0]?.segments?.[0]?.data?.text ?? "").startsWith("修了三处崩溃，换了新图标。"),
+      String(cardNodes[0]?.segments?.[0]?.data?.text ?? "").slice(0, 40),
+    );
+    check(
+      "第四条是链接",
+      String(cardNodes[3]?.segments?.[0]?.data?.text ?? "").startsWith("完整更新日志："),
+      String(cardNodes[3]?.segments?.[0]?.data?.text ?? "").slice(0, 40),
+    );
     const nested = nestedForwardsOf(filesCard);
-    check("文件卡里嵌一条更新摘要", nested.length === 1, JSON.stringify(nested.length));
-    const innerNodes = nested[0]?.data?.messages ?? [];
-    const innerTexts = innerNodes.map((node) => node.segments?.[0]?.data?.text ?? "");
+    check("第二条收变更、第三条收文件", nested.length === 2, JSON.stringify(nested.length));
+    check("第二条是变更详情卡", nested[0]?.data?.title === "变更详情", String(nested[0]?.data?.title));
+    check("第三条是文件列表卡", nested[1]?.data?.title === "文件列表", String(nested[1]?.data?.title));
+
+    const changeCards = nested[0]?.data?.messages ?? [];
+    check("变更整组收起，每条一张小卡", changeCards.length === 3, JSON.stringify(changeCards.length));
+    const firstCard = changeCards[0]?.segments?.[0]?.data ?? {};
     check(
-      "内层与摘要卡同一份内容",
-      innerTexts[0] === "修了三处崩溃，换了新图标。" && innerTexts[innerTexts.length - 1].startsWith("完整更新日志："),
-      JSON.stringify(innerTexts),
+      "小卡卡面是标题与标签",
+      firstCard.title === "草稿保留" && JSON.stringify(firstCard.preview) === JSON.stringify(["新功能", "重要"]),
+      JSON.stringify([firstCard.title, firstCard.preview]),
     );
     check(
-      "内层节点作者也是机器人自己",
-      innerNodes.length > 0 && innerNodes.every((node) => node.user_id === 1161722058),
-      JSON.stringify(innerNodes.map((node) => node.user_id)),
+      "小卡展开才有描述",
+      firstCard.messages?.[0]?.segments?.[0]?.data?.text === "草稿保留" &&
+        firstCard.messages?.[1]?.segments?.[0]?.data?.text === "草稿附件跨重启保留。",
+      JSON.stringify((firstCard.messages ?? []).map((msg) => msg.segments?.[0]?.data?.text)),
     );
     check(
-      "只嵌一层",
-      innerNodes.every((node) => (node.segments ?? []).every((seg) => seg.type !== "forward")),
-      JSON.stringify(innerNodes.map((node) => (node.segments ?? []).map((seg) => seg.type))),
+      "小卡作者也是机器人自己",
+      changeCards.every((card) => card.user_id === 1161722058),
+      JSON.stringify(changeCards.map((card) => card.user_id)),
+    );
+
+    const fileCards = nested[1]?.data?.messages ?? [];
+    check("文件整组收起，每份一张小卡", fileCards.length === 2, JSON.stringify(fileCards.length));
+    const firstFileCard = fileCards[0]?.segments?.[0]?.data ?? {};
+    check(
+      "文件小卡卡面是文件名与大小",
+      firstFileCard.title === "HanaAgent-Setup-1.2.3.exe" && JSON.stringify(firstFileCard.preview) === JSON.stringify(["598.0 MB"]),
+      JSON.stringify([firstFileCard.title, firstFileCard.preview]),
+    );
+    check(
+      "文件小卡里一对 file 与 sha256",
+      (firstFileCard.messages ?? []).length === 2 &&
+        firstFileCard.messages[0]?.segments?.[0]?.type === "file" &&
+        String(firstFileCard.messages[1]?.segments?.[0]?.data?.text ?? "").startsWith("sha256 "),
+      JSON.stringify((firstFileCard.messages ?? []).map((msg) => msg.segments?.[0]?.type)),
+    );
+    check(
+      "层三不再嵌套",
+      changeCards
+        .concat(fileCards)
+        .flatMap((card) => card.segments?.[0]?.data?.messages ?? [])
+        .every((msg) => (msg.segments ?? []).every((seg) => seg.type !== "forward")),
+      JSON.stringify(changeCards.concat(fileCards).map((card) => card.segments?.[0]?.data?.messages?.length)),
+    );
+    check(
+      "每份文件小卡都带 sha256 行",
+      fileCards.every((card) =>
+        (card.segments?.[0]?.data?.messages ?? []).some((msg) =>
+          String(msg.segments?.[0]?.data?.text ?? "").startsWith("sha256 "),
+        ),
+      ),
+      JSON.stringify(fileCards.map((card) => (card.segments?.[0]?.data?.messages ?? []).length)),
     );
     check("没有 Assets 标题条", !texts.some((text) => text.startsWith("【Assets")), JSON.stringify(texts));
 
@@ -829,7 +902,8 @@ async function main() {
     const filesCard = filesCardOf(sdk);
     check("补齐时才发文件卡", Boolean(filesCard), "没有文件卡");
     const cardTexts = textsOf(filesCard);
-    check("文件卡里列全两份", cardTexts.some((text) => text.includes(EXE)) && cardTexts.some((text) => text.includes(ZIP)), JSON.stringify(cardTexts));
+    const cardNames = fileSegmentsOf(filesCard).map((seg) => seg.data.name);
+    check("文件卡里列全两份", cardNames.includes(EXE) && cardNames.includes(ZIP), JSON.stringify(cardNames));
 
     // 再跑一遍：什么都不缺，也不再发卡。
     const before = sdk.calls.length;
@@ -998,31 +1072,51 @@ async function main() {
       JSON.stringify(preview.preview) === JSON.stringify(["上传了 1 个文件"]),
       JSON.stringify(preview.preview),
     );
-    check("底部写两样都有", preview.summary === "查看文件与更新摘要", String(preview.summary));
+    check("底部写两样都有", preview.summary === "查看变更与文件", String(preview.summary));
   });
 
-  await scenario("18. 嵌套发不出去时摘要还能退成正文", async () => {
+  await scenario("18. 汇总卡三条节点，嵌套发不出去时退成正文", async () => {
     const nodes = buildFileNodes({
       publishedAt: "2026-11-07T09:15:00.000Z",
       files: [{ name: "a.exe", size: 1024, file_id: "FILE-a", md5: "d".repeat(32), sha256: "e".repeat(64) }],
       senderName: "NeNeko",
       senderUin: 1161722058,
-      summaryNodes: [
-        { name: "NeNeko", uin: 1161722058, text: "修了三处崩溃。" },
-        { name: "NeNeko", uin: 1161722058, text: "[修复] 崩溃\n启动不再闪退。" },
-      ],
+      summary: "修了三处崩溃。",
+      items: [{ kind: "fix", title: { zh: "崩溃" }, summary: { zh: "启动不再闪退。" }, importance: "high" }],
+      tag: "v1.2.3",
     });
-    const nestedNode = nodes.find((node) => (node.segments ?? []).some((seg) => seg.type === "forward"));
-    check("嵌套节点带得下正文", nestedNode?.text === "修了三处崩溃。\n\n[修复] 崩溃\n启动不再闪退。", String(nestedNode?.text));
+    check("固定四条节点", nodes.length === 4, JSON.stringify(nodes.map((node) => (node.text ?? "forward").slice(0, 10))));
     check(
-      "嵌套的是整份摘要",
-      (nestedNode?.segments?.[0]?.data?.messages ?? []).length === 2,
-      JSON.stringify(nestedNode?.segments?.[0]?.data?.messages),
+      "第一条只是摘要",
+      nodes[0]?.text === "修了三处崩溃。",
+      String(nodes[0]?.text ?? "").slice(0, 40),
     );
     check(
-      "摘要排在文件之后、校验之前",
-      nodes.indexOf(nestedNode) === 1 && String(nodes[nodes.length - 1]?.text ?? "").startsWith("SHA256SUMS"),
-      JSON.stringify(nodes.map((node) => (node.text ?? "file").slice(0, 12))),
+      "第二条退成文字时带描述",
+      String(nodes[1]?.text ?? "").includes("[修复] 崩溃") && String(nodes[1]?.text ?? "").includes("启动不再闪退。"),
+      String(nodes[1]?.text ?? ""),
+    );
+    check(
+      "第三条退成文字时是 SHA256SUMS",
+      String(nodes[2]?.text ?? "").startsWith("SHA256SUMS") && String(nodes[2]?.text ?? "").includes("e".repeat(64) + "  a.exe"),
+      String(nodes[2]?.text ?? "").slice(0, 60),
+    );
+    check(
+      "第四条是链接",
+      String(nodes[3]?.text ?? "").startsWith("完整更新日志：") && String(nodes[3]?.text ?? "").includes("/releases/tag/v1.2.3"),
+      String(nodes[3]?.text ?? "").slice(0, 60),
+    );
+    const changeCard = nodes[1]?.segments?.[0]?.data?.messages?.[0] ?? {};
+    const cardPayload = changeCard?.segments?.[0]?.data ?? {};
+    check(
+      "变更小卡卡面带重要",
+      JSON.stringify(cardPayload.preview) === JSON.stringify(["修复", "重要"]),
+      JSON.stringify(cardPayload.preview),
+    );
+    check(
+      "变更小卡展开是标题与描述",
+      (cardPayload.messages ?? []).map((msg) => msg.segments?.[0]?.data?.text).join(" | ") === "崩溃 | 启动不再闪退。",
+      JSON.stringify((cardPayload.messages ?? []).map((msg) => msg.segments?.[0]?.data?.text)),
     );
   });
 

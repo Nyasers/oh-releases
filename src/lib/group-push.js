@@ -70,6 +70,9 @@ function pickZh(value) {
   return "";
 }
 
+/** 变更卡里描述的上限。卡片页的条目描述一般两百字内，给得下就不截。 */
+const ITEM_DETAIL_MAX = 600;
+
 /** 超长就截断，不把多字节字符切一半。 */
 function clampText(text, max) {
   const value = String(text ?? "");
@@ -182,69 +185,159 @@ export function buildSummaryNodes({
   return nodes;
 }
 
+/** 一张小卡里的消息：Milky 的转发消息形状。 */
+function cardMessage(segments, { name, uin, at }) {
+  return { user_id: uin, sender_name: name, ...(at.time ? { time: at.time } : {}), segments };
+}
+
+/** 一条只包一层 forward 段的节点：列表里显示它自己那张小卡，点开才是内容。 */
+function cardNode({ messages, title, preview, summary, name, uin, at }) {
+  const data = { messages };
+  if (title) data.title = title;
+  if (preview && preview.length) data.preview = preview.slice(0, 4);
+  if (summary) data.summary = summary;
+  return { name, uin, ...at, segments: [{ type: "forward", data }] };
+}
+
 /**
- * 文件卡：安装包本体，末尾附一份更新摘要。
+ * 一条变更 → 一张小卡。
  *
- * 有 file_id 与 md5 的，节点里放文件段（合并转发里就是可点开下载的文件条目）；
- * 段里只引用群里那一份，不重传。缺这两样的退回纯文字，写明名字、大小与它在群文件里。
- * SHA256SUMS 单独一条节点，负责核对。
- *
- * summaryNodes 是摘要卡那份节点：这里不铺开，而是整份嵌成一条聊天记录。群里只看到
- * 一张卡，先挑文件，想看改了什么再点开那一层。节点同时带 text，嵌套发不出去退成
- * 普通消息时仍有内容。
+ * 卡面是标题与两枚标签（类型、两端的重要性），展开后才是标题与描述。标签只标两端：
+ * 大部分变更都是中间档，逐条挂一个没用的徽标只是噪声。
  */
-export function buildFileNodes({ publishedAt, files, senderName, senderUin, summaryNodes }) {
+function changeCardNode(item, { name, uin, at }) {
+  const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
+  const title = pickZh(item.title) || kindLabel;
+  const brief = clampText(pickZh(item.summary), ITEM_DETAIL_MAX);
+  const importance = typeof item.importance === "string" ? item.importance : "";
+  const preview = [kindLabel];
+  if (importance === "high") preview.push("重要");
+  else if (importance === "low") preview.push("次要");
+  const messages = [cardMessage([{ type: "text", data: { text: title } }], { name, uin, at })];
+  if (brief) messages.push(cardMessage([{ type: "text", data: { text: brief } }], { name, uin, at }));
+  return cardNode({ messages, title, preview, name, uin, at });
+}
+
+/** 一份文件 → 一张小卡：卡面是文件名与大小，展开是文件段与 sha256。 */
+function fileCardNode(file, { name, uin, at }) {
+  const size = formatBytes(file.size);
+  const messages = [];
+  if (file.file_id && file.md5) {
+    messages.push(
+      cardMessage(
+        [{ type: "file", data: { file_id: file.file_id, name: file.name, size: Number(file.size) || 0, md5: file.md5 } }],
+        { name, uin, at },
+      ),
+    );
+  } else {
+    const lines = ["已传到群文件"];
+    if (size) lines.push(size);
+    messages.push(cardMessage([{ type: "text", data: { text: lines.join("\n") } }], { name, uin, at }));
+  }
+  if (typeof file.sha256 === "string" && file.sha256) {
+    messages.push(cardMessage([{ type: "text", data: { text: "sha256 " + file.sha256 } }], { name, uin, at }));
+  }
+  return cardNode({ messages, title: file.name, preview: size ? [size] : [], name, uin, at });
+}
+
+/** 变更整组退成普通消息时的文字：一条一段，类型与标题在前，描述在后。 */
+function changeListText(changes) {
+  return changes
+    .map((text) => String(text ?? "").trim())
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/**
+ * 文件卡（汇总卡）：一条卡说清这一版。
+ *
+ * 顶层固定四条，多一版变更也不会让群卡变胖：
+ *   1. 摘要：这版干了什么，整段铺开
+ *   2. 变更：整组收一层，展开后每条一张小卡（标题 + 标签，再展开才是描述）
+ *   3. 文件：整组收一层，展开后每份一对 file 段与 sha256
+ *   4. 链接：这一版在 GitHub 上的页面
+ *
+ * 每条节点同时带 text：嵌套发不出去时退成普通消息，这一条仍有东西可发。
+ */
+export function buildFileNodes({ publishedAt, files, senderName, senderUin, summary, items, tag }) {
   const uin = Number(senderUin) || 0;
   const name = String(senderName ?? "HanaAgent").slice(0, 40);
   const nodes = [];
   // 节点时间同样用这一版的发布时间。
   const stamp = unixSeconds(publishedAt);
   const at = stamp ? { time: stamp } : {};
-  const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
-  for (const file of uploaded) {
-    if (file.file_id && file.md5) {
-      nodes.push({
-        name,
-        uin,
-        ...at,
-        segments: [
-          {
-            type: "file",
-            data: { file_id: file.file_id, name: file.name, size: Number(file.size) || 0, md5: file.md5 },
+
+  // ---- 第一条：摘要
+  const brief = pickZh(summary);
+  if (brief) nodes.push({ name, uin, ...at, text: clampText(brief, NODE_TEXT_MAX) });
+
+  // ---- 第二条：变更整组一层，每条一张小卡
+  const items2 = (Array.isArray(items) ? items : []).filter(Boolean);
+  if (items2.length) {
+    const cards = items2.map((item) => changeCardNode(item, { name, uin, at }));
+    const flat = items2.map((item) => {
+      const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
+      const title = pickZh(item.title);
+      const desc = pickZh(item.summary);
+      return ["[" + kindLabel + "]" + (title ? " " + title : ""), desc].filter(Boolean).join("\n");
+    });
+    nodes.push({
+      name,
+      uin,
+      ...at,
+      text: clampText(changeListText(flat), NODE_TEXT_MAX),
+      segments: [
+        {
+          type: "forward",
+          data: {
+            messages: toMilkyMessages(cards),
+            // 总卡标题固定，具体的东西放预览行；提示只当卡片属性，不进内层消息。
+            title: "变更详情",
+            preview: items2.slice(0, 4).map((item) => pickZh(item.title) || KIND_LABEL[item.kind] || "变更"),
+            prompt: "点开逐条看",
           },
-        ],
-      });
-      continue;
-    }
-    const size = formatBytes(file.size);
-    const lines = [file.name];
-    if (size) lines.push(size);
-    lines.push("已传到群文件");
-    if (file.sha256) lines.push("sha256 " + file.sha256);
-    nodes.push({ name, uin, ...at, text: clampText(lines.join("\n"), NODE_TEXT_MAX) });
+        },
+      ],
+    });
   }
-  // 摘要：内容与摘要卡完全一致，只是换了一层聊天记录。
-  const inner = Array.isArray(summaryNodes) ? summaryNodes.filter((node) => node && (node.text || node.segments)) : [];
-  if (inner.length) {
-    const flat = inner
-      .map((node) => String(node.text ?? ""))
-      .filter(Boolean)
-      .join("\n\n");
+
+  // ---- 第三条：文件整组一层，每份一对 file 与 sha256
+  const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
+  if (uploaded.length) {
+    const cards = uploaded.map((file) => fileCardNode(file, { name, uin, at }));
+    const sums = uploaded
+      .filter((file) => typeof file.sha256 === "string" && file.sha256)
+      .map((file) => String(file.sha256) + "  " + file.name);
+    const flat = sums.length
+      ? "SHA256SUMS\n" + sums.join("\n")
+      : uploaded.map((file) => file.name).join("\n");
     nodes.push({
       name,
       uin,
       ...at,
       text: clampText(flat, NODE_TEXT_MAX),
-      segments: [{ type: "forward", data: { messages: toMilkyMessages(inner) } }],
+      segments: [
+        {
+          type: "forward",
+          data: {
+            messages: toMilkyMessages(cards),
+            title: "文件列表",
+            preview: uploaded.slice(0, 4).map((file) => {
+              const size = formatBytes(file.size);
+              return size ? file.name + " · " + size : file.name;
+            }),
+            prompt: "点开选平台",
+          },
+        },
+      ],
     });
   }
-  // CHECKSUMS：把 SHA256SUMS 一并带上。文件条目负责下载，这一节负责核对。
-  const sums = uploaded
-    .filter((file) => typeof file.sha256 === "string" && file.sha256)
-    .map((file) => String(file.sha256) + "  " + file.name);
-  if (sums.length) {
-    nodes.push({ name, uin, ...at, text: clampText("SHA256SUMS\n" + sums.join("\n"), NODE_TEXT_MAX) });
-  }
+
+  // ---- 第四条：这一版在 GitHub 上的页面。裸链接在 QQ 里会自动变成可点的蓝色链接，
+  // 放在最后，读完条表就知道点哪儿看全部细节。
+  const tagText = typeof tag === "string" ? tag.trim() : "";
+  if (tagText) nodes.push({ name, uin, ...at, text: clampText("完整更新日志：\n" + releaseUrl(tagText), NODE_TEXT_MAX) });
+
   return nodes;
 }
 
@@ -890,22 +983,23 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     }
 
     const self = await resolveSelf();
-    const summaryNodes = await summaryNodesFor(version, self, info);
     const nodes = buildFileNodes({
       publishedAt: info.releaseAt ?? info.digest.generatedAt ?? null,
       files: uploaded,
       senderName: self.nickname,
       senderUin: self.uin,
-      summaryNodes,
+      summary: version.summary?.zh ?? info.digest.summary?.zh ?? "",
+      items: info.items,
+      tag: version.tag,
     });
     if (!nodes.length) return null;
 
     const label = typeof version.version === "string" ? version.version : version.tag;
-    // 汇总卡正面：摘要那三行原样，第四行写这次传上去了几个文件。文件名在文件条目里。
+    // 汇总卡正面：摘要那三行原样，第四行写这次传上去了几个文件。
     const preview = {
       source: "HanaAgent " + label,
       news: [...info.news, "上传了 " + uploaded.length + " 个文件"].slice(0, 4),
-      summary: summaryNodes.length > 0 ? "查看文件与更新摘要" : "查看 " + uploaded.length + " 个文件",
+      summary: "查看变更与文件",
     };
 
     if (self.uin > 0) {
