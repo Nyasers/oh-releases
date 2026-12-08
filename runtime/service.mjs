@@ -149,10 +149,10 @@ server.on("upgrade", (req, socket, head) => {
   let client = null;
 
   /**
-   * 上行：一条连接同时跑请求与推送。
+   * 上行：一条命令，结果按事件推回去。
    *
-   * 页面发 `{id, method, path, body}`，这里转给 body.dispatch，再用同一个 id 把
-   * 结果发回去。页面不用再为每个动作发一次 HTTP。
+   * 页面不按 id 等回执：成功走 `emits` 指定的事件（与主动推送同一套处理，
+   * 到两次也不会出问题），失败走 `command.failed`。
    */
   const handleMessage = async (text) => {
     let message = null;
@@ -161,23 +161,21 @@ server.on("upgrade", (req, socket, head) => {
     } catch {
       return;
     }
-    const id = message?.id;
-    if (id === undefined || id === null) return;
+    const cmd = String(message.cmd ?? message.op ?? "");
+    const params = message.params ?? null;
 
-    const op = String(message.op ?? "");
-    const call = resolveOp(op, message.params);
-    if (call.error) {
+    const failWith = (code, message) => {
       client?.send(
-        JSON.stringify({
-          id,
-          ok: false,
-          error: { code: call.error, message: call.message },
-        }),
+        JSON.stringify({ type: "command.failed", payload: { cmd, error: { code, message } } }),
       );
+    };
+
+    const call = resolveOp(cmd, params);
+    if (call.error) {
+      failWith(call.error, call.message);
       return;
     }
 
-    let reply;
     try {
       const out = await body.dispatch({
         method: call.method,
@@ -188,27 +186,26 @@ server.on("upgrade", (req, socket, head) => {
       const payload = out?.payload ?? null;
       const status = Number(out?.status) || 200;
       if (status >= 400 || payload?.ok === false) {
-        reply = {
-          id,
-          ok: false,
-          status,
-          error: payload?.error ?? { code: "OP_FAILED", message: "操作失败" },
-        };
-      } else {
-        // 身体各路由的回包自带 ok:true，与外层重复；剥掉，只留协议层那一个。
-        const data = payload && typeof payload === "object" ? { ...payload } : payload;
-        if (data && typeof data === "object") delete data.ok;
-        reply = { id, ok: true, data };
+        const error = payload?.error ?? { code: "CMD_FAILED", message: "命令失败" };
+        failWith(error.code ?? "CMD_FAILED", error.message ?? "命令失败");
+        return;
+      }
+      // 身体各路由的回包自带 ok:true，与事件层重复；剥掉，只留数据。
+      const data = payload && typeof payload === "object" ? { ...payload } : {};
+      if (data && typeof data === "object") delete data.ok;
+      // 事件是主路：页面订阅它更新状态，与主动推送同一套处理。
+      if (call.emits) {
+        client?.send(
+          JSON.stringify({ type: call.emits, payload: { ...call.echo, ...data } }),
+        );
+      }
+      // 带了 id 的老路径仍旧给一份回执，页面迁到纯事件后就能删掉。
+      if (message.id !== undefined && message.id !== null) {
+        client?.send(JSON.stringify({ id: message.id, ok: true, data }));
       }
     } catch (error) {
-      reply = {
-        id,
-        ok: false,
-        status: 500,
-        error: { code: "STREAM_FAILED", message: String(error?.message ?? error) },
-      };
+      failWith("CMD_FAILED", String(error?.message ?? error));
     }
-    client?.send(JSON.stringify(reply));
   };
 
   client = acceptWebSocket(req, socket, head, {

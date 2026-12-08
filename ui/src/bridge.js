@@ -149,10 +149,23 @@ async function connect() {
 }
 
 /**
- * 调一个身体的操作。
+ * 发一条命令，不等回执。
  *
- * `op` 是 `runtime/ops.mjs` 里登记过的名字（`state.get`、`releases.list` 之类），
- * `params` 是一个普通对象；读操作里的键会变成查询参数，写操作整份当请求体。
+ * 结果按事件推回来（事件名见 `runtime/ops.mjs` 的 `emits`），失败则是一条
+ * `command.failed`。页面订阅这些事件更新状态，与主动推送走同一套处理。
+ */
+export async function command(cmd, params) {
+  if (!(await connect())) throw new Error("连不上身体，稍后重试");
+  const socket = source;
+  if (!socket || socket.readyState !== 1) throw new Error("连接未就绪");
+  socket.send(JSON.stringify({ cmd, params: params ?? null }));
+}
+
+/**
+ * 调一个身体的操作并等回执。
+ *
+ * `op` 是 `runtime/ops.mjs` 里登记过的名字，`params` 是一个普通对象。这条路径
+ * 在页面全量迁到事件之前先留着。
  */
 export async function call(op, params) {
   if (!(await connect())) throw new Error("连不上身体，稍后重试");
