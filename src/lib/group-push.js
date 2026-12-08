@@ -54,13 +54,8 @@ export function pickAssetsBySuffix(assets, suffixes) {
 /** 终态：这些状态不会再变，继续轮询没有意义。 */
 const TERMINAL = new Set(["done", "failed", "canceled", "unknown"]);
 
-/** 变更类型的显示顺序与名字。与 digest 里的 kind 一一对应。 */
-const KIND_ORDER = ["feature", "fix", "improvement", "migration"];
+/** 变更类型的名字。与 digest 里的 kind 一一对应。 */
 const KIND_LABEL = { feature: "新功能", fix: "修复", improvement: "改进", migration: "迁移" };
-
-/** 资产分类，与卡片页那三组一致：双击能装的 / 解压能用的 / 其余配套件。 */
-const INSTALLER_SUFFIXES = new Set(["exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage"]);
-const ARCHIVE_SUFFIXES = new Set(["zip", "tgz", "tar", "7z", "gz", "xz"]);
 
 /** 单个节点最多多少字。节点就是一整条消息，太长在手机客户端会被截断。 */
 const NODE_TEXT_MAX = 3000;
@@ -83,7 +78,7 @@ function clampText(text, max) {
 }
 
 /** ISO 时间 → “2026-11-07 16:44”（本机时区）。解析不出来返回 null。 */
-export function formatPublished(iso) {
+function formatDateTime(iso) {
   const ms = Date.parse(String(iso ?? ""));
   if (!Number.isFinite(ms)) return null;
   const at = new Date(ms);
@@ -92,20 +87,6 @@ export function formatPublished(iso) {
     at.getFullYear() + "-" + pad(at.getMonth() + 1) + "-" + pad(at.getDate()) +
     " " + pad(at.getHours()) + ":" + pad(at.getMinutes())
   );
-}
-
-/** 一组文件名的最长公共前缀。 */
-function commonPrefix(names) {
-  const list = Array.isArray(names) ? names.filter((n) => typeof n === "string" && n) : [];
-  if (list.length === 0) return "";
-  let prefix = list[0];
-  for (const name of list) {
-    let i = 0;
-    while (i < prefix.length && i < name.length && prefix[i] === name[i]) i += 1;
-    prefix = prefix.slice(0, i);
-    if (!prefix) break;
-  }
-  return prefix;
 }
 
 /** 字节数 → “390.5 MB”。0 或非法值返回 null。 */
@@ -122,29 +103,13 @@ function formatBytes(bytes) {
   return (unit === 0 ? Math.round(value).toString() : value.toFixed(1)) + " " + units[unit];
 }
 
-/**
- * 从文件名里切出「类型名」：去掉产品名与版本号，只留平台、架构与扩展名。
- *
- * HanaAgent-1.6.20-beta-Linux-amd64.deb → Linux-amd64.deb
- * 按版本号切，单个文件也能用，不依赖同类文件的公共前缀。切不出来返回 null。
- */
-function typeNameOf(name, version) {
-  const full = String(name ?? "");
-  const v = String(version ?? "").trim().replace(/^v/i, "");
-  if (!v) return null;
-  const idx = full.toLowerCase().indexOf(v.toLowerCase());
-  if (idx < 0) return null;
-  const rest = full.slice(idx + v.length).replace(/^[-_.]+/, "");
-  return rest.length >= 4 && !rest.startsWith(".") ? rest : null;
-}
-
-/** ISO 时间 → unix 秒。合并转发的节点时间要的是秒，不是毫秒。 */
 /** 上一版的 tag：版本记录里没有就退回 digest 里那份。 */
 function previousTagOf(version, detail) {
   const value = version?.previousTag ?? detail?.previousTag ?? null;
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+/** ISO 时间 → unix 秒。合并转发的节点时间要的是秒，不是毫秒。 */
 function unixSeconds(iso) {
   const ms = Date.parse(String(iso ?? ""));
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
@@ -793,10 +758,12 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
   }
 
   /**
-   * 这一版的摘要节点：一句概括、一条变更一个节点、最后是 Release 链接。
-   * 摘要卡整份发它，文件卡把它嵌成一条聊天记录。
+   * 摘要卡正面的那几行：条数与两行时间。
+   *
+   * 文件卡也用它：同一份正面先讲一遍，末尾再加一行文件数，两张卡看上去就是一件事的
+   * 两个阶段。最多三行，给文件卡留一格。
    */
-  async function summaryNodesFor(version, self) {
+  function summaryNewsOf(version) {
     const detail = store.getVersion(version.tag);
     const digest = detail?.digest ?? {};
     const items = Array.isArray(version.items)
@@ -804,14 +771,34 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       : Array.isArray(digest.items)
         ? digest.items
         : [];
+    const previousTag = previousTagOf(version, detail);
+    // 发布时间取自 GitHub Release（poll 时从 atom 记下的 release_at）；取不到就不提。
     const releaseAt = store.getState("release_at:" + version.tag, null);
+    // 两种时间分开：更新于 = digest 生成时间，发布于 = GitHub Release 的时间。
+    const updatedText = formatDateTime(digest.generatedAt);
+    const releasedText = formatDateTime(releaseAt);
+    const news = [];
+    if (items.length > 0) {
+      news.push(previousTag ? "自 " + previousTag + " 起 " + items.length + " 项更新" : "共 " + items.length + " 项更新");
+    }
+    if (updatedText) news.push("更新于 " + updatedText);
+    if (releasedText) news.push("发布于 " + releasedText);
+    return { detail, digest, items, releaseAt, news };
+  }
+
+  /**
+   * 这一版的摘要节点：一句概括、一条变更一个节点、最后是 Release 链接。
+   * 摘要卡整份发它，文件卡把它嵌成一条聊天记录。
+   */
+  async function summaryNodesFor(version, self, info) {
+    const ctx = info ?? summaryNewsOf(version);
     const who = self ?? (await resolveSelf());
     return buildSummaryNodes({
       tag: version.tag,
       version: typeof version.version === "string" ? version.version : null,
-      publishedAt: releaseAt ?? digest.generatedAt ?? null,
-      summary: version.summary?.zh ?? digest.summary?.zh ?? "",
-      items,
+      publishedAt: ctx.releaseAt ?? ctx.digest.generatedAt ?? null,
+      summary: version.summary?.zh ?? ctx.digest.summary?.zh ?? "",
+      items: ctx.items,
       senderName: who.nickname,
       senderUin: who.uin,
     });
@@ -830,32 +817,13 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     // pushVersion 里调用时固定传 force:false；手动「发摘要卡」按钮传 force:true 才重发。
     if (!force && store.getState(key, null) === "1") return { ok: true, skipped: "already-summarized" };
 
-    const detail = store.getVersion(version.tag);
-    const digest = detail?.digest ?? {};
-    const items = Array.isArray(version.items)
-      ? version.items
-      : Array.isArray(digest.items)
-        ? digest.items
-        : [];
-    const previousTag = previousTagOf(version, detail);
-    // 发布时间取自 GitHub Release（poll 时从 atom 记下的 release_at）；取不到才退回 digest 生成时间。
-    const releaseAt = store.getState("release_at:" + version.tag, null);
+    const info = summaryNewsOf(version);
     const self = await resolveSelf();
-    const nodes = await summaryNodesFor(version, self);
+    const nodes = await summaryNodesFor(version, self, info);
     if (!nodes.length) return null;
 
     const label = typeof version.version === "string" ? version.version : version.tag;
-    const itemCount = Array.isArray(items) ? items.length : 0;
-    // 两行时间：更新于是 digest 生成时间，发布于才是 GitHub Release 的时间。
-    const updatedText = formatPublished(digest.generatedAt);
-    const releasedText = formatPublished(releaseAt);
-    const news = [];
-    if (itemCount > 0) {
-      news.push(previousTag ? "自 " + previousTag + " 起 " + itemCount + " 项更新" : "共 " + itemCount + " 项更新");
-    }
-    if (updatedText) news.push("更新于 " + updatedText);
-    if (releasedText) news.push("发布于 " + releasedText);
-    const preview = { source: "HanaAgent " + label, news: news.slice(0, 3), summary: "查看更新详情" };
+    const preview = { source: "HanaAgent " + label, news: info.news.slice(0, 3), summary: "查看更新详情" };
 
     if (self.uin > 0) {
       const sent = await sendGroupForward(sdk, target.id, nodes, preview);
@@ -886,9 +854,9 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
    * 跳过的那份从列表拿 file_id，md5 没有就本地算，仍然进文件条目。
    */
   async function announceFiles({ version, group, files, meta }) {
-    const detail = store.getVersion(version.tag);
-    const digest = detail?.digest ?? {};
-    const assets = Array.isArray(detail?.assets) && detail.assets.length > 0 ? detail.assets : version.assets ?? [];
+    const info = summaryNewsOf(version);
+    const assets =
+      Array.isArray(info.detail?.assets) && info.detail.assets.length > 0 ? info.detail.assets : version.assets ?? [];
     const byName = new Map(assets.map((asset) => [asset.name, asset]));
     const wanted = (Array.isArray(files) ? files : []).filter((name) => typeof name === "string" && name);
     const pool = wanted.length ? wanted : assets.map((asset) => asset.name).filter(Boolean);
@@ -921,11 +889,10 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       file.md5 = await md5OfFile(version.tag, file.name);
     }
 
-    const releaseAt = store.getState("release_at:" + version.tag, null);
     const self = await resolveSelf();
-    const summaryNodes = await summaryNodesFor(version, self);
+    const summaryNodes = await summaryNodesFor(version, self, info);
     const nodes = buildFileNodes({
-      publishedAt: releaseAt ?? digest.generatedAt ?? null,
+      publishedAt: info.releaseAt ?? info.digest.generatedAt ?? null,
       files: uploaded,
       senderName: self.nickname,
       senderUin: self.uin,
@@ -934,23 +901,11 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     if (!nodes.length) return null;
 
     const label = typeof version.version === "string" ? version.version : version.tag;
-    // 文件卡摘要：一行一个文件，按版本号切出类型名（单个文件也行），后面跟 (大小)。
-    const names = uploaded.map((file) => file.name);
-    const prefix = commonPrefix(names);
-    const previewNews = uploaded.map((file, index) => {
-      const type = typeNameOf(names[index], label);
-      let short = type;
-      if (!short) {
-        const rest = names[index].slice(prefix.length);
-        short = rest.length >= 4 && !rest.startsWith(".") ? rest : names[index];
-      }
-      const size = formatBytes(file.size);
-      return size ? short + " (" + size + ")" : short;
-    });
+    // 汇总卡正面：摘要那三行原样，第四行写这次传上去了几个文件。文件名在文件条目里。
     const preview = {
       source: "HanaAgent " + label,
-      news: previewNews,
-      summary: "查看 " + uploaded.length + " 个文件" + (summaryNodes.length > 0 ? "（附更新摘要）" : ""),
+      news: [...info.news, "上传了 " + uploaded.length + " 个文件"].slice(0, 4),
+      summary: summaryNodes.length > 0 ? "查看文件与更新摘要" : "查看 " + uploaded.length + " 个文件",
     };
 
     if (self.uin > 0) {

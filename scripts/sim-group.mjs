@@ -381,10 +381,11 @@ async function main() {
     check("卡片标题是版本号", preview.title === "HanaAgent 1.2.3", JSON.stringify(preview));
     check("摘要卡写条数", JSON.stringify(preview.preview) === JSON.stringify(["共 3 项更新"]), JSON.stringify(preview.preview));
     check(
-      "文件卡摘要列文件名与大小",
-      JSON.stringify(filesPreview.preview) === JSON.stringify(["Setup-1.2.3.exe (598.0 MB)", "macOS-arm64.zip (537.0 MB)"]),
+      "汇总卡正面写条数与文件数",
+      JSON.stringify(filesPreview.preview) === JSON.stringify(["共 3 项更新", "上传了 2 个文件"]),
       JSON.stringify(filesPreview.preview),
     );
+    check("汇总卡底部写两样都有", filesPreview.summary === "查看文件与更新摘要", String(filesPreview.summary));
     check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
     const nodes = forward?.params?.message?.[0]?.data?.messages ?? [];
     const texts = nodes.map((node) => node.segments[0].data.text);
@@ -708,7 +709,12 @@ async function main() {
       JSON.stringify(preview.preview),
     );
     const filesPreview = filesCardOf(sdk)?.params?.message?.[0]?.data ?? {};
-    check("文件卡摘要列文件名", JSON.stringify(filesPreview.preview) === JSON.stringify(["HanaAgent-Setup-1.2.3.exe (598.0 MB)"]), JSON.stringify(filesPreview.preview));
+    check(
+      "汇总卡正面与摘要卡对齐，末尾加一行文件数",
+      JSON.stringify(filesPreview.preview) ===
+        JSON.stringify(["自 v1.2.2 起 3 项更新", "更新于 2026-11-07 16:44", "发布于 2026-11-07 17:15", "上传了 1 个文件"]),
+      JSON.stringify(filesPreview.preview),
+    );
     check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
     check(
       "正文第一条不再重复日期",
@@ -969,7 +975,7 @@ async function main() {
     );
   });
 
-  await scenario("17. 单个文件也用类型名（按版本切，不靠公共前缀）", async ({ store }) => {
+  await scenario("17. 汇总卡正面只写数量，不列文件名", async ({ store }) => {
     const NAME = "HanaAgent-1.6.20-beta-Linux-amd64.deb";
     const sdk = makeSdk();
     await createGroupPusher({
@@ -988,11 +994,11 @@ async function main() {
     );
     const preview = filesCardOf(sdk)?.params?.message?.[0]?.data ?? {};
     check(
-      "单个文件摘要用类型名",
-      JSON.stringify(preview.preview) === JSON.stringify(["Linux-amd64.deb (355.6 MB)"]),
+      "单个文件也只写数量",
+      JSON.stringify(preview.preview) === JSON.stringify(["上传了 1 个文件"]),
       JSON.stringify(preview.preview),
     );
-    check("底部写文件数", preview.summary === "查看 1 个文件（附更新摘要）", String(preview.summary));
+    check("底部写两样都有", preview.summary === "查看文件与更新摘要", String(preview.summary));
   });
 
   await scenario("18. 嵌套发不出去时摘要还能退成正文", async () => {
