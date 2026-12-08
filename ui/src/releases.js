@@ -1017,7 +1017,7 @@ function ReleasesCard() {
       // 事件通道在时，进度由 oh-releases:download-progress 推过来，这里只做兵底；
       // 通道不可用（没授权、或事件在页面外面发掉了）才回到 600 毫秒那种密度。
       loadState().catch(() => {});
-    }, eventsLiveRef.current ? 5000 : 600);
+    }, eventsLiveRef.current ? 60000 : 600);
 
     return () => {
       stopped = true;
@@ -1208,7 +1208,7 @@ function ReleasesCard() {
         .catch(() => {
           // 拉不到就先不更新：下一拍再试，不把状态判死。
         });
-    }, eventsLiveRef.current ? 10000 : 2500);
+    }, eventsLiveRef.current ? 60000 : 2500);
     return () => clearInterval(timer);
   }, [currentTag, currentDetail, applyUploadRows]);
 
@@ -1315,7 +1315,6 @@ function ReleasesCard() {
     const offs = [];
     let cancelled = false;
     const subscribe = (type, handler) => {
-      // 长连优先：身体一写这里就到。连不上再退回壳的同源广播。
       const live = onEvent(type, handler);
       offs.push(live.off);
       live.ready.then((ok) => {
@@ -1323,16 +1322,7 @@ function ReleasesCard() {
           live.off();
           return;
         }
-        if (ok) {
-          eventsLiveRef.current = true;
-          return;
-        }
-        try {
-          offs.push(hana.appEvents.on(type, handler));
-          eventsLiveRef.current = true;
-        } catch {
-          // 两条都不通：靠下面的兵底轮询。
-        }
+        if (ok) eventsLiveRef.current = true;
       });
     };
 
@@ -1419,9 +1409,10 @@ function ReleasesCard() {
 
     // 事件通道在时这一拍只是兵底（新版本已经由事件推过来了），放宽到一分钟；
     // 没有通道时保持十秒。
+    // 新版本由事件推过来，这一拍只兵底：防止事件在页面没开时发掉了。
     const timer = setInterval(() => {
       void tick();
-    }, eventsLiveRef.current ? 60000 : SENTINEL_MS);
+    }, eventsLiveRef.current ? 300000 : SENTINEL_MS);
     const onVisibility = () => {
       if (document.visibilityState === "visible") void tick();
     };

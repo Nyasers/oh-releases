@@ -464,12 +464,23 @@ export function createBody({ dataDir, downloads, milky }) {
       if (percent !== null && percent === prev.percent && now - prev.at < 1000) return;
     }
     lastProgress.set(key, { at: now, percent });
+    // 带上连接池与总速度：任务页要这些东西，不然每一帧都得回头拉一份快照。
+    let live = null;
+    try {
+      live = downloads.status();
+    } catch {
+      live = null;
+    }
+    const totalSpeed = (live?.downloads ?? []).reduce((sum, row) => sum + (Number(row.speed) || 0), 0);
     publish("oh-releases:download-progress", {
       key,
       done,
       total,
       percent,
       speed: Number(item?.speed) || 0,
+      connections: Number(item?.connections) || 0,
+      pool: live?.pool ?? null,
+      totalSpeed,
     });
   }
   let syncTimer = null;

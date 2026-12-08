@@ -32,8 +32,8 @@ const POLL_MS = 1000;
  */
 const IDLE_POLL_MS = 2000;
 
-/** 事件通道能用时的空闲刷新间隔：新任务由事件叫醒，这里只为兵底。 */
-const IDLE_FALLBACK_MS = 15000;
+/** 事件通道能用时的兵底刷新间隔：只防事件丢失。 */
+const FALLBACK_MS = 60000;
 
 /**
  * 总连接数的档位：1、2、4、8 … 1024。
@@ -497,6 +497,34 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     }
   }, []);
 
+  /** 进度事件只改那一行，不重拉：连接池与总速度也在事件里。 */
+  const applyProgress = React.useCallback((payload) => {
+    const key = String(payload?.key ?? "");
+    if (!key) return;
+    setData((prev) => {
+      if (!prev) return prev;
+      const downloads = Array.isArray(prev.downloads)
+        ? prev.downloads.map((row) =>
+            row && row.key === key
+              ? {
+                  ...row,
+                  done: Number(payload.done) || 0,
+                  total: Number(payload.total) || Number(row.total) || 0,
+                  speed: Number(payload.speed) || 0,
+                  connections: Number(payload.connections) || 0,
+                }
+              : row,
+          )
+        : prev.downloads;
+      return {
+        ...prev,
+        downloads,
+        pool: payload.pool ?? prev.pool,
+        totalSpeed: Number(payload.totalSpeed) || 0,
+      };
+    });
+  }, []);
+
   /** 事件通道能不能用：订阅成功就说明能用，轮询据此决定是兵底还是主路。 */
   const eventsLiveRef = React.useRef(false);
 
@@ -511,35 +539,24 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     void load();
   }, [active, load]);
 
-  /** 下载/发群的事件都在这里叫醒：从别的视图发起任务也能立刻看到。 */
+  /** 下载/发群的终态事件与上传状态变化要重拉；进度由 applyProgress 直接吃。 */
   React.useEffect(() => {
     const offs = [];
     let cancelled = false;
-    for (const type of [
-      "oh-releases:download",
-      "oh-releases:download-progress",
-      "oh-releases:group-upload",
-    ]) {
-      // 长连优先，连不上再退回壳的同源广播。
-      const live = onEvent(type, wake);
+    const bind = (type, handler) => {
+      const live = onEvent(type, handler);
       offs.push(live.off);
       live.ready.then((ok) => {
         if (cancelled) {
           live.off();
           return;
         }
-        if (ok) {
-          eventsLiveRef.current = true;
-          return;
-        }
-        try {
-          offs.push(hana.appEvents.on(type, wake));
-          eventsLiveRef.current = true;
-        } catch {
-          // 通道不可用：靠下面的轮询。
-        }
+        if (ok) eventsLiveRef.current = true;
       });
-    }
+    };
+    bind("oh-releases:download-progress", applyProgress);
+    bind("oh-releases:download", wake);
+    bind("oh-releases:group-upload", wake);
     return () => {
       cancelled = true;
       for (const off of offs) {
@@ -550,7 +567,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
         }
       }
     };
-  }, [wake]);
+  }, [applyProgress, wake]);
 
   // 挂载与切回任务页时各拉一次；非活动期间不拉（事件也只在活动时叫醒）。
   React.useEffect(() => {
@@ -580,15 +597,12 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     uploads.some((item) => ACTIVE_UPLOAD_STATES.has(item.state));
   React.useEffect(() => {
     if (!active) return undefined;
-    const idle = eventsLiveRef.current ? IDLE_FALLBACK_MS : IDLE_POLL_MS;
-    const timer = setInterval(
-      () => {
-        load();
-      },
-      hasActive ? POLL_MS : idle,
-    );
+    // 事件负责即时更新，这里只兵底：连不上长连、或事件在页面外面发掉了。
+    const timer = setInterval(() => {
+      load();
+    }, eventsLiveRef.current ? FALLBACK_MS : IDLE_POLL_MS);
     return () => clearInterval(timer);
-  }, [active, hasActive, load]);
+  }, [active, load]);
 
   // 服务返回的 limit 与我们刚设的值一致时，撤掉覆盖。
   React.useEffect(() => {
