@@ -19,7 +19,7 @@ import "./downloads.css";
 import "./releases.css";
 import "./material.css";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
-import { api, bodyApi, bodyPostJson, onEvent, postJson } from "./bridge.js";
+import { call, onEvent } from "./bridge.js";
 import { SettingsPanel } from "./settings-panel.js";
 import { TasksPanel } from "./downloads-panel.js";
 
@@ -733,7 +733,7 @@ function ReleasesCard() {
 
   const loadState = React.useCallback(async () => {
     try {
-      const next = await api("state");
+      const next = await call("state.get");
       setAppState(next);
       if (next?.unread) setUnread(next.unread);
       return next;
@@ -743,7 +743,7 @@ function ReleasesCard() {
   }, []);
 
   const loadPage = React.useCallback(async () => {
-    return bodyApi("releases?limit=" + FETCH_LIMIT + "&offset=0");
+    return call("releases.list", { limit: FETCH_LIMIT, offset: 0 });
   }, []);
 
   /**
@@ -770,7 +770,7 @@ function ReleasesCard() {
       const pending = inflightRef.current.get(tag);
       if (pending) return pending;
     }
-    const request = bodyApi("releases/" + encodeURIComponent(tag) + (force ? "?refresh=1" : ""))
+    const request = call("releases.get", { tag, refresh: force ? 1 : null })
       .then((detail) => {
         detailsRef.current = { ...detailsRef.current, [tag]: detail };
         setDetails(detailsRef.current);
@@ -796,7 +796,7 @@ function ReleasesCard() {
     setError(null);
     setNotice(null);
     try {
-      const [page, state] = await Promise.all([loadPage(), api("state")]);
+      const [page, state] = await Promise.all([loadPage(), call("state.get")]);
       setList({ items: page.items ?? [], total: page.total ?? 0, offset: 0 });
       setAppState(state);
       // 哨兵的基线：这一次列表与库里的版本数已经对齐，下一次发现不同才是“库变了”。
@@ -961,7 +961,7 @@ function ReleasesCard() {
     // 回填期间的新条目由事件推过来；定时器只当兵底，所以起回填后不马上开始转。
     if (!coldStartRef.current) {
       coldStartRef.current = true;
-      postJson("backfill", {})
+      call("backfill.start")
         .then(() => armFallback())
         .catch((err) => {
           setNotice("获取历史版本失败：" + err.message, "warn");
@@ -1097,7 +1097,7 @@ function ReleasesCard() {
     setChecking(true);
     setNotice(null);
     try {
-      const result = await postJson("check", {});
+      const result = await call("check.run");
       const fresh = result?.newVersions ?? [];
       if (result?.notModified) {
         setNotice("上游没有变化（304，零字节）。");
@@ -1133,7 +1133,7 @@ function ReleasesCard() {
       setDownloading((prev) => ({ ...prev, [key]: true }));
       setNotice(null);
       try {
-        const result = await bodyPostJson("download", { tag, name: asset.name });
+        const result = await call("download.start", { tag, name: asset.name });
         setNotice(
           result?.started === false
             ? asset.name + " 已经在下载。"
@@ -1203,7 +1203,7 @@ function ReleasesCard() {
     );
     if (!busy) return undefined;
     const timer = setInterval(() => {
-      bodyApi("group/uploads?tag=" + encodeURIComponent(currentTag))
+      call("group.uploads", { tag: currentTag })
         .then((payload) => applyUploadRows(currentTag, payload?.items))
         .catch(() => {
           // 拉不到就先不更新：下一拍再试，不把状态判死。
@@ -1217,7 +1217,7 @@ function ReleasesCard() {
     async (tag, asset) => {
       setNotice(null);
       try {
-        await bodyPostJson("group/upload", { tag, name: asset.name });
+        await call("group.upload", { tag, name: asset.name });
         setNotice("已重新排上 " + asset.name + "，传完会在群里说一声。");
         // 先本地标一步，那一行的丸子立刻回到“传中”，还顺手启动进度轮询。
         applyUploadEvent({ tag, name: asset.name, state: "preparing" });
@@ -1240,8 +1240,8 @@ function ReleasesCard() {
     setRetryingGroup(true);
     setNotice(null);
     try {
-      await bodyPostJson("group/upload", { tag: currentTag });
-      const rows = await bodyApi("group/uploads?tag=" + encodeURIComponent(currentTag));
+      await call("group.upload", { tag: currentTag });
+      const rows = await call("group.uploads", { tag: currentTag });
       applyUploadRows(currentTag, rows?.items);
       setNotice("已重新把这一版排上传，进度会自己更新。");
     } catch (err) {
@@ -1261,11 +1261,7 @@ function ReleasesCard() {
     setNotice(null);
     try {
       for (const asset of assets) {
-        await api("download", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ tag: currentTag, name: asset.name }),
-        });
+        await call("download.start", { tag: currentTag, name: asset.name });
       }
       setNotice("已排队下载 " + assets.length + " 个文件。", "ok");
     } catch (err) {
@@ -1476,7 +1472,7 @@ function ReleasesCard() {
     // 同一个 tag 只发一次：/state 每十秒回来一次，不能每跳一下都写库。
     if (seenSentRef.current === latestTag) return;
     seenSentRef.current = latestTag;
-    postJson("seen", {})
+    call("seen.mark")
       .then((result) => {
         if (result?.unread) setUnread(result.unread);
       })
@@ -1485,22 +1481,6 @@ function ReleasesCard() {
         if (seenSentRef.current === latestTag) seenSentRef.current = null;
       });
   }, [status, view, index, list.items, pageVisible]);
-
-  /**
-   * 未读快照一变，就让后端把卡片页按钮上的点重画一次。
-   *
-   * 后端是那颗点的唯一写入者，页面只报告「快照变了」。页面重载会把宿主的 chrome
-   * 描述带回默认、点也跟着没；而快照会从初值变成库里的真实值，这一跳正好把它补回来。
-   * 已经对齐时后端读一次就返回，不写。
-   */
-  const unreadKey = (Number(unread?.count) || 0) + "|" + (unread?.latestTag ?? "");
-  const unreadKeyRef = React.useRef(null);
-  React.useEffect(() => {
-    if (status !== "ready") return;
-    if (unreadKeyRef.current === unreadKey) return;
-    unreadKeyRef.current = unreadKey;
-    postJson("activity", {}).catch(() => {});
-  }, [status, unreadKey]);
 
   // ---- 渲染
 

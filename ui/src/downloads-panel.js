@@ -1,5 +1,5 @@
 import { hana } from "@hana/app-sdk/ui";
-import { api, bodyApi, bodyPostJson, onEvent } from "./bridge.js";
+import { call, onEvent } from "./bridge.js";
 import React from "react";
 import { EmptyState, ErrorState, Tooltip } from "@hana/app-sdk/components";
 import { Busy, Button, Tabs } from "./m3.js";
@@ -481,9 +481,9 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
   const load = React.useCallback(async () => {
     try {
       const [next, uploadPage] = await Promise.all([
-        bodyApi("downloads"),
+        call("downloads.list"),
         // 传群的任务读 App 自己的表；它读不到不该把下载一并砸了。
-        bodyApi("group/uploads").catch(() => null),
+        call("group.uploads").catch(() => null),
       ]);
       setData(next);
       if (uploadPage) setUploads(Array.isArray(uploadPage.items) ? uploadPage.items : []);
@@ -599,7 +599,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
       setPendingLimit(limit);
       setLimitBusy(true);
       try {
-        await bodyPostJson("downloads/pool", { limit });
+        await call("downloads.pool", { limit });
         await load();
       } catch (limitError) {
         setPendingLimit(null);
@@ -637,7 +637,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     async (item, action) => {
       setBusyKey(item.key);
       try {
-        await bodyPostJson("downloads/action", { key: item.key, action });
+        await call("downloads.action", { key: item.key, action });
         await load();
       } catch (actionError) {
         onToast?.(actionError.message, "error");
@@ -653,11 +653,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     async (item) => {
       setUploadBusy(item.tag + "/" + item.name);
       try {
-        await api("group/upload", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ tag: item.tag, name: item.name }),
-        });
+        await call("group.upload", { tag: item.tag, name: item.name });
         await load();
       } catch (retryError) {
         onToast?.(retryError.message, "error");

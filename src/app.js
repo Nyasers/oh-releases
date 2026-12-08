@@ -138,6 +138,29 @@ export default defineApp(async (sdk) => {
     return c.json(out.payload ?? { ok: false, error: { code: "BAD_BODY_REPLY", message: "身体没有回包" } }, out.status);
   };
 
+  /**
+   * 把宿主侧的两项推给身体。
+   *
+   * 页面直连身体读 state，读不到宿主的任务计划，所以壳定期（以及会改计划的事件之后）
+   * 把计划快照与调度体检灌进去，身体的 state / settings 顺手带上。
+   */
+  async function pushHostInfo() {
+    try {
+      const out = await callBody("/state").catch(() => null);
+      const lastCheckAt = Number(out?.payload?.last_check_at) || null;
+      await callBody("/host-info", {
+        method: "POST",
+        body: {
+          schedule: await scheduleSnapshot(sdk),
+          scheduling: await schedulingHealth(sdk, { lastCheckAt }),
+        },
+        timeoutMs: 8000,
+      });
+    } catch (error) {
+      logWarn("宿主信息没推给身体：" + messageOf(error));
+    }
+  }
+
   // ------------------------------------------------------------ 通知与状态点
 
   /**
@@ -161,12 +184,27 @@ export default defineApp(async (sdk) => {
       }
       return;
     }
+    if (type === "oh-releases:checked") {
+      // 手动检查现在直连身体，壳不知道；收到这条就把计划节拍推后，并刷新宿主信息。
+      await alignScheduleClock(sdk);
+      void pushHostInfo();
+      return;
+    }
     if (type === "activity") {
       const unread = Number(payload.unread) || 0;
       await syncActivity(unread);
       // 未读也推给页面：拿到授权后，页面不用再自己守着哨兵轮询。
       emitEvent("oh-releases:activity", { unread });
       return;
+    }
+    if (type === "oh-releases:backfill" && payload?.state === "completed") {
+      // 回填现在也是页面直连身体发起的：结束一次就把计划对齐、宿主信息刷新。
+      void (async () => {
+        const out = await callBody("/interval").catch(() => null);
+        const sec = Number(out?.payload?.intervalSec);
+        if (Number.isInteger(sec) && sec > 0) await ensureSchedule(sdk, sec).catch(() => {});
+      })();
+      void pushHostInfo();
     }
     emitEvent(type, payload);
   }
@@ -196,6 +234,7 @@ export default defineApp(async (sdk) => {
   let pumping = false;
   let pumpTimer = null;
   let pumpDelay = EVENT_POLL_MS;
+  let pumpTicks = 0;
 
   async function pumpEvents() {
     if (pumping) return;
@@ -216,6 +255,9 @@ export default defineApp(async (sdk) => {
         : events.length > 0
           ? EVENT_POLL_MS
           : EVENT_IDLE_POLL_MS;
+      // 计划状态不常变，但也得让直连的页面看到：几拍推一次就够。
+      pumpTicks += 1;
+      if (pumpTicks % 5 === 0) void pushHostInfo();
     } catch {
       // 身体还没起来、或在重载中：下一拍再密一点试。
       pumpDelay = EVENT_POLL_MS;
@@ -232,6 +274,8 @@ export default defineApp(async (sdk) => {
   };
 
   schedulePump();
+  // 页面一打开就要看计划状态：装载时先灌一次，之后靠 pump 的节奏补。
+  void pushHostInfo();
 
   // ------------------------------------------------------------ 任务 handler
 
@@ -399,6 +443,7 @@ export default defineApp(async (sdk) => {
       "/schedule/resume",
       route(async (c) => {
         const result = await ensureSchedule(sdk, await readInterval());
+        void pushHostInfo();
         return c.json({
           ...result,
           schedule: await scheduleSnapshot(sdk),

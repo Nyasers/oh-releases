@@ -83,6 +83,7 @@ const readJson = (req) =>
   });
 
 import { acceptWebSocket, isWebSocketUpgrade } from "./ws.mjs";
+import { resolveOp } from "./ops.mjs";
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -162,22 +163,46 @@ server.on("upgrade", (req, socket, head) => {
     }
     const id = message?.id;
     if (id === undefined || id === null) return;
-    const method = String(message.method ?? "GET").toUpperCase();
-    const parsed = new URL(String(message.path ?? "/"), "http://127.0.0.1");
+
+    const op = String(message.op ?? "");
+    const call = resolveOp(op, message.params);
+    if (call.error) {
+      client?.send(
+        JSON.stringify({
+          id,
+          ok: false,
+          error: { code: call.error, message: call.message },
+        }),
+      );
+      return;
+    }
+
     let reply;
     try {
       const out = await body.dispatch({
-        method,
-        path: parsed.pathname.replace(/\/+$/, "") || "/",
-        query: parsed.searchParams,
-        body: message.body ?? null,
+        method: call.method,
+        path: call.path,
+        query: call.query,
+        body: call.body,
       });
-      reply = { id, status: out?.status ?? 200, payload: out?.payload ?? null };
+      const payload = out?.payload ?? null;
+      const status = Number(out?.status) || 200;
+      if (status >= 400 || payload?.ok === false) {
+        reply = {
+          id,
+          ok: false,
+          status,
+          error: payload?.error ?? { code: "OP_FAILED", message: "操作失败" },
+        };
+      } else {
+        reply = { id, ok: true, data: payload };
+      }
     } catch (error) {
       reply = {
         id,
+        ok: false,
         status: 500,
-        payload: { ok: false, error: { code: "STREAM_FAILED", message: String(error?.message ?? error) } },
+        error: { code: "STREAM_FAILED", message: String(error?.message ?? error) },
       };
     }
     client?.send(JSON.stringify(reply));

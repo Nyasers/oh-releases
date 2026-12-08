@@ -1326,11 +1326,28 @@ export function createBody({ dataDir, downloads, milky }) {
   // ------------------------------------------------------------ 页面数据
 
   /** 设置页要的整份读数：校验用的常量、落点、可选项、发群状态都在这里。 */
+  /**
+   * 宿主侧的两项：计划快照与调度体检。
+   *
+   * 页面直连身体，读不到宿主的任务计划，所以壳把这两项推过来存着，state 与
+   * settings 返回时顺手带上。壳没推过就是 null，页面按「宿主没报」处理。
+   */
+  let hostInfo = { schedule: null, scheduling: null, at: 0 };
+
+  /** 上一次报出去的未读数：页面重载后卡片点靠这一比补回来。 */
+  let lastUnreadCount = null;
+
   async function settingsPayload() {
     const settings = currentSettings();
     return {
       ok: true,
       settings,
+      schedule: hostInfo.schedule,
+      scheduling: hostInfo.scheduling,
+      scheduleActive:
+        hostInfo.schedule !== null &&
+        hostInfo.schedule?.enabled !== false &&
+        !(Array.isArray(hostInfo.schedule?.suspension) && hostInfo.schedule.suspension.length > 0),
       intervals: INTERVAL_PRESETS,
       limits: {
         minIntervalSec: MIN_INTERVAL_SEC,
@@ -1381,6 +1398,8 @@ export function createBody({ dataDir, downloads, milky }) {
         absent: store.listAbsent().length,
       },
       backfill: jobs.backfillSnapshot(),
+      schedule: hostInfo.schedule,
+      scheduling: hostInfo.scheduling,
       downloads: downloadsSnapshot(downloads.status()),
       autoRetrying: retryQueue.size,
       settings: {
@@ -1539,7 +1558,24 @@ export function createBody({ dataDir, downloads, milky }) {
     },
 
     async "GET /state"() {
-      return { status: 200, payload: stateSnapshot() };
+      const payload = stateSnapshot();
+      // 页面重载会把宿主 chrome 带回默认、卡片点也跟着没；未读数一变就推一条，壳据此重画。
+      const count = Number(payload?.unread?.count) || 0;
+      if (count !== lastUnreadCount) {
+        lastUnreadCount = count;
+        publish("activity", { unread: count });
+      }
+      return { status: 200, payload };
+    },
+
+    /** 壳把宿主侧的两项推过来；页面直连身体时靠它拿计划状态。 */
+    async "POST /host-info"({ body }) {
+      hostInfo = {
+        schedule: body?.schedule ?? null,
+        scheduling: body?.scheduling ?? null,
+        at: Date.now(),
+      };
+      return { status: 200, payload: { ok: true } };
     },
 
     /**
@@ -1598,6 +1634,8 @@ export function createBody({ dataDir, downloads, milky }) {
           },
         };
       }
+      // 手动检查也要让壳知道：计划节拍要从这次检查起算。
+      publish("oh-releases:checked", { checkedAt: result.checkedAt ?? Date.now() });
       return {
         status: 200,
         payload: {
@@ -1608,7 +1646,6 @@ export function createBody({ dataDir, downloads, milky }) {
         },
       };
     },
-
     async "POST /download"({ body }) {
       const tag = typeof body?.tag === "string" ? body.tag.trim() : "";
       const name = typeof body?.name === "string" ? body.name.trim() : "";

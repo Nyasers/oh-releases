@@ -1,16 +1,15 @@
 /**
- * ui/src/bridge.js — 页面到身体的两条路。
+ * ui/src/bridge.js — 页面到身体的一条长连。
  *
  * 壳只管宿主集成与 runtime 生命周期：它告诉页面当前 runtimeId（`/runtime`），
- * 高频数据与长连由页面自己打到宿主的 `_runtime` 挂载上。这条挂载与页面同源、
- * 自带 surface 凭据，也支持长连接，所以进度不必再经壳中转。
+ * 之后页面与身体之间只有一条 WebSocket。上行是 `{id, op, params}`，下行是
+ * `{id, ok, data}` 或 `{id, ok, error}`，推送是 `{type, payload}`，不带 HTTP 的形状。
  *
- * 会动宿主资源的动作（定时计划、通知、卡片点）仍旧走壳：那些只有 App 主进程
- * 能碰，页面直连身体反而会把它们丢掉。
+ * 唯一的例外是 `shell()`：恢复定时检查这类纯宿主操作身体做不了，仍旧走壳的路由。
  */
 import { hana } from "@hana/app-sdk/ui";
 
-/** 当前的挂载前缀，例如 `_runtime/<runtimeId>`。空串表示退回壳的路由。 */
+/** 当前的挂载前缀，例如 `_runtime/<runtimeId>`。 */
 let prefix = "";
 let resolving = null;
 
@@ -32,122 +31,12 @@ async function resolvePrefix() {
   return resolving;
 }
 
-/** 身体重起会换 runtimeId：这一条打不通就丢掉缓存，下次重新问。 */
+/** 身体重起会换 runtimeId：连接断了就丢掉缓存，下次重新问。 */
 export function forgetRuntime() {
   prefix = "";
 }
 
-function join(prefixValue, path) {
-  const tail = String(path ?? "").replace(/^\/+/, "");
-  return prefixValue ? prefixValue + "/" + tail : tail;
-}
-
-async function request(path, init, { direct }) {
-  const base = direct ? await resolvePrefix() : "";
-  const response = await hana.api.fetch(join(base, path), init);
-  let body = null;
-  try {
-    body = await response.json();
-  } catch {
-    body = null;
-  }
-  if (!response.ok) {
-    // 404 / 401 多半是身体换了 runtimeId：下一次调用重新问一遍。
-    if (direct && (response.status === 401 || response.status === 404)) forgetRuntime();
-    const code = body?.error?.code ?? "HTTP_" + response.status;
-    const message = body?.error?.message ?? "请求失败（" + response.status + "）";
-    const error = new Error(message);
-    error.code = code;
-    error.status = response.status;
-    error.field = body?.error?.field ?? null;
-    throw error;
-  }
-  return body;
-}
-
-/** 走壳：需要宿主资源或需要壳合并过的视图。 */
-export function api(path, init) {
-  return request(path, init, { direct: false });
-}
-
-/** 直连身体：高频只读数据，不经过壳。连接在时走同一条长连，不在时退回 HTTP。 */
-export async function bodyApi(path, init) {
-  if (await connect()) {
-    try {
-      return await overStream(path, init);
-    } catch (error) {
-      // 业务错误直接抛；只有传输层面的失败才值得换条路重试。
-      if (error?.status) throw error;
-    }
-  }
-  return request(path, init, { direct: true });
-}
-
-/** 在同一条长连上发一次请求，按 id 等回包。 */
-function overStream(path, init) {
-  const socket = source;
-  if (!socket || socket.readyState !== 1) return Promise.reject(new Error("连接未就绪"));
-  return new Promise((resolve, reject) => {
-    const id = ++seq;
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error("请求超时"));
-    }, 30000);
-    pending.set(id, { resolve, reject, timer });
-    let body = null;
-    if (typeof init?.body === "string") {
-      try {
-        body = JSON.parse(init.body);
-      } catch {
-        body = null;
-      }
-    }
-    try {
-      socket.send(
-        JSON.stringify({
-          id,
-          method: String(init?.method ?? "GET").toUpperCase(),
-          path,
-          body,
-        }),
-      );
-    } catch (error) {
-      clearTimeout(timer);
-      pending.delete(id);
-      reject(error);
-    }
-  });
-}
-
-export function postJson(path, payload) {
-  return api(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload ?? {}),
-  });
-}
-
-/** 直连身体的写操作（起下载、改连接池、发群）：不需要宿主资源，走同一条长连。 */
-export function bodyPostJson(path, payload) {
-  return bodyApi(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload ?? {}),
-  });
-}
-
-/** 长连地址（SSE），直连身体。拿不到 runtimeId 时返回 null，调用方回落到轮询。 */
-export async function bodyStreamUrl(path) {
-  const base = await resolvePrefix();
-  if (!base) return null;
-  try {
-    return hana.api.url(join(base, path));
-  } catch {
-    return null;
-  }
-}
-
-/* ——— 事件长连 ——— */
+/* ——— 长连 ——— */
 
 const listeners = new Map();
 const pending = new Map();
@@ -155,29 +44,6 @@ let seq = 0;
 let source = null;
 let connecting = null;
 let retryTimer = null;
-
-/** 同一个连接上两种消息：带 id 的是请求回包，其余是推送。 */
-function handleMessage(data) {
-  if (data && data.id !== undefined && data.id !== null) {
-    const entry = pending.get(data.id);
-    if (!entry) return;
-    pending.delete(data.id);
-    clearTimeout(entry.timer);
-    const status = Number(data.status) || 0;
-    const payload = data.payload ?? null;
-    if (status >= 400 || payload?.ok === false) {
-      const error = new Error(payload?.error?.message ?? "请求失败（" + status + "）");
-      error.code = payload?.error?.code ?? "HTTP_" + status;
-      error.status = status;
-      error.field = payload?.error?.field ?? null;
-      entry.reject(error);
-      return;
-    }
-    entry.resolve(payload);
-    return;
-  }
-  dispatch(data);
-}
 
 function dispatch(data) {
   const type = String(data?.type ?? "");
@@ -192,11 +58,26 @@ function dispatch(data) {
   }
 }
 
+function settle(data) {
+  const entry = pending.get(data.id);
+  if (!entry) return;
+  pending.delete(data.id);
+  clearTimeout(entry.timer);
+  if (data.ok === false) {
+    const error = new Error(data.error?.message ?? "操作失败");
+    error.code = data.error?.code ?? "OP_FAILED";
+    error.field = data.error?.field ?? null;
+    entry.reject(error);
+    return;
+  }
+  entry.resolve(data.data ?? null);
+}
+
 function reconnectLater() {
   if (retryTimer) return;
   retryTimer = setTimeout(() => {
     retryTimer = null;
-    if (listeners.size) void connect();
+    if (listeners.size || pending.size) void connect();
   }, 3000);
 }
 
@@ -204,9 +85,10 @@ async function connect() {
   if (source) return true;
   if (connecting) return connecting;
   const task = (async () => {
-    const url = await bodyStreamUrl("events/stream");
-    if (!url) return false;
-    const socket = new WebSocket(url.replace(/^http/i, "ws"));
+    const base = await resolvePrefix();
+    if (!base) return false;
+    const url = hana.api.url(base + "/events/stream").replace(/^http/i, "ws");
+    const socket = new WebSocket(url);
     const opened = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve(false), 5000);
       socket.onopen = () => {
@@ -233,9 +115,9 @@ async function connect() {
       } catch {
         return;
       }
-      // 心跳帧不需要往下发。
       if (data?.type === "ping" || data?.type === "pong") return;
-      handleMessage(data);
+      if (data && data.id !== undefined && data.id !== null) settle(data);
+      else dispatch(data);
     };
     socket.onclose = () => {
       source = null;
@@ -245,7 +127,6 @@ async function connect() {
         entry.reject(new Error("连接已断开"));
       }
       pending.clear();
-      // 身体换了 runtimeId，或者断网了：下一次重问再连。
       forgetRuntime();
       reconnectLater();
     };
@@ -268,10 +149,36 @@ async function connect() {
 }
 
 /**
+ * 调一个身体的操作。
+ *
+ * `op` 是 `runtime/ops.mjs` 里登记过的名字（`state.get`、`releases.list` 之类），
+ * `params` 是一个普通对象；读操作里的键会变成查询参数，写操作整份当请求体。
+ */
+export async function call(op, params) {
+  if (!(await connect())) throw new Error("连不上身体，稍后重试");
+  const socket = source;
+  if (!socket || socket.readyState !== 1) throw new Error("连接未就绪");
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("操作超时：" + op));
+    }, 30000);
+    pending.set(id, { resolve, reject, timer });
+    try {
+      socket.send(JSON.stringify({ id, op, params: params ?? null }));
+    } catch (error) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(error);
+    }
+  });
+}
+
+/**
  * 订阅一条后端事件。
  *
- * 返回 `{ off, ready }`：`ready` 在长连真的建起来之后才变真，调用方据此决定
- * 还要不要保留壳的广播通道作为回落。
+ * 返回 `{ off, ready }`：`ready` 在长连真的建起来之后才变真。
  */
 export function onEvent(type, handler) {
   const set = listeners.get(type) ?? new Set();
@@ -284,4 +191,25 @@ export function onEvent(type, handler) {
     },
     ready: connect(),
   };
+}
+
+/**
+ * 走壳：只有身体做不了的事才用（恢复定时检查这类宿主操作）。
+ *
+ * 这条路径会先把 runtimeId 清掉，保证后面再建长连时重新问一次。
+ */
+export async function shell(path, init) {
+  const response = await hana.api.fetch(path, init);
+  let body = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  if (!response.ok) {
+    const error = new Error(body?.error?.message ?? "请求失败（" + response.status + "）");
+    error.code = body?.error?.code ?? "HTTP_" + response.status;
+    throw error;
+  }
+  return body;
 }
