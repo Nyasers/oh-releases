@@ -514,7 +514,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMi
     setPushing(true);
     setPushNote(null);
     try {
-      const page = await call("releases.list", { limit: 1, offset: 0 });
+      const page = await call("releases.page", { limit: 1, offset: 0 });
       const latest = Array.isArray(page?.items) ? page.items[0] : null;
       if (!latest) {
         setPushNote("库里还没有任何版本，先跑一次检查。");

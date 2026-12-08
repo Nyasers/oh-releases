@@ -749,7 +749,7 @@ function ReleasesCard() {
 
   const loadPage = React.useCallback(async () => {
     if (pageInFlight.current) return pageInFlight.current;
-    const task = call("releases.list", { limit: FETCH_LIMIT, offset: 0 });
+    const task = call("releases.page", { limit: FETCH_LIMIT, offset: 0 });
     pageInFlight.current = task;
     task.then(
       () => {
@@ -786,7 +786,7 @@ function ReleasesCard() {
       const pending = inflightRef.current.get(tag);
       if (pending) return pending;
     }
-    const request = call("releases.get", { tag, refresh: force ? 1 : null })
+    const request = call("releases.get", { tag, ...(force ? { refresh: 1 } : {}) })
       .then((detail) => {
         detailsRef.current = { ...detailsRef.current, [tag]: detail };
         setDetails(detailsRef.current);
