@@ -2,12 +2,13 @@
  * ui/src/bridge.js — 页面到身体的一条长连。
  *
  * 壳只管宿主集成与 runtime 生命周期：它告诉页面当前 runtimeId（`/runtime`），
- * 之后页面与身体之间只有一条 WebSocket。上行是 `{id, op, params}`，下行是
- * `{id, ok, data}` 或 `{id, ok, error}`，推送是 `{type, payload}`，不带 HTTP 的形状。
+ * 之后页面与身体之间只有一条 socket.io 连接。上行是命令 `{cmd, params}`，下行
+ * 是事件 `{type, payload}`；事件与主动推送走同一套处理，收到两次也不会出问题。
  *
  * 唯一的例外是 `shell()`：恢复定时检查这类纯宿主操作身体做不了，仍旧走壳的路由。
  */
 import { hana } from "@hana/app-sdk/ui";
+import { io } from "socket.io-client";
 
 /** 当前的挂载前缀，例如 `_runtime/<runtimeId>`。 */
 let prefix = "";
@@ -39,101 +40,84 @@ export function forgetRuntime() {
 /* ——— 长连 ——— */
 
 const listeners = new Map();
-const pending = new Map();
-let seq = 0;
-let source = null;
+let socket = null;
 let connecting = null;
 let retryTimer = null;
 
-function dispatch(data) {
-  const type = String(data?.type ?? "");
-  const set = listeners.get(type);
+function dispatch(type, payload) {
+  const set = listeners.get(String(type ?? ""));
   if (!set) return;
   for (const handler of set) {
     try {
-      handler(data.payload ?? {});
+      handler(payload ?? {});
     } catch {
       // 一个订阅者出错不该影响别人。
     }
   }
 }
 
-function settle(data) {
-  const entry = pending.get(data.id);
-  if (!entry) return;
-  pending.delete(data.id);
-  clearTimeout(entry.timer);
-  if (data.ok === false) {
-    const error = new Error(data.error?.message ?? "操作失败");
-    error.code = data.error?.code ?? "OP_FAILED";
-    error.field = data.error?.field ?? null;
-    entry.reject(error);
-    return;
-  }
-  entry.resolve(data.data ?? null);
-}
-
 function reconnectLater() {
   if (retryTimer) return;
   retryTimer = setTimeout(() => {
     retryTimer = null;
-    if (listeners.size || pending.size) void connect();
+    if (listeners.size) void connect();
   }, 3000);
 }
 
+/** 把代理前缀折成 socket.io 的连接目标：路径要带上整段代理前缀。 */
+function resolveTarget(base) {
+  const url = new URL(hana.api.url(base + "/events/stream"));
+  const query = {};
+  for (const [key, value] of url.searchParams) query[key] = value;
+  return {
+    uri: url.protocol + "//" + url.host,
+    options: {
+      // 服务端声明的 path 是 /events/stream，经代理后前面多了整段前缀。
+      path: url.pathname + "/",
+      query,
+      transports: ["websocket"],
+      // 重连由我们自己管：身体换了 runtimeId 时 URL 要重算。
+      reconnection: false,
+      forceNew: true,
+      timeout: 6000,
+    },
+  };
+}
+
 async function connect() {
-  if (source) return true;
+  if (socket?.connected) return true;
   if (connecting) return connecting;
   const task = (async () => {
     const base = await resolvePrefix();
     if (!base) return false;
-    const url = hana.api.url(base + "/events/stream").replace(/^http/i, "ws");
-    const socket = new WebSocket(url);
+    const target = resolveTarget(base);
+    const client = io(target.uri, target.options);
     const opened = await new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(false), 5000);
-      socket.onopen = () => {
+      const timer = setTimeout(() => resolve(false), 6000);
+      client.on("connect", () => {
         clearTimeout(timer);
         resolve(true);
-      };
-      socket.onerror = () => {
+      });
+      client.on("connect_error", () => {
         clearTimeout(timer);
         resolve(false);
-      };
+      });
     });
     if (!opened) {
       try {
-        socket.close();
+        client.close();
       } catch {
         // 已经关了。
       }
       return false;
     }
-    socket.onmessage = (event) => {
-      let data = null;
-      try {
-        data = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      if (data?.type === "ping" || data?.type === "pong") return;
-      if (data && data.id !== undefined && data.id !== null) settle(data);
-      else dispatch(data);
-    };
-    socket.onclose = () => {
-      source = null;
-      // 断线时把等着回包的请求一并结束，免得页面一直转。
-      for (const entry of pending.values()) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error("连接已断开"));
-      }
-      pending.clear();
+    client.onAny((type, payload) => dispatch(type, payload));
+    client.on("disconnect", () => {
+      socket = null;
       forgetRuntime();
       reconnectLater();
-    };
-    socket.onerror = () => {
-      // close 会跟着来，收尾放在那里做。
-    };
-    source = socket;
+    });
+    socket = client;
     return true;
   })();
   connecting = task;
@@ -151,40 +135,36 @@ async function connect() {
 /**
  * 发一条命令，不等回执。
  *
- * 结果按事件推回来（事件名见 `runtime/ops.mjs` 的 `emits`），失败则是一条
- * `command.failed`。页面订阅这些事件更新状态，与主动推送走同一套处理。
+ * 结果按事件推回来（事件名见 `runtime/ops.mjs` 的 `emits`），失败是一条
+ * `command.failed`。页面订阅这些事件更新状态。
  */
 export async function command(cmd, params) {
   if (!(await connect())) throw new Error("连不上身体，稍后重试");
-  const socket = source;
-  if (!socket || socket.readyState !== 1) throw new Error("连接未就绪");
-  socket.send(JSON.stringify({ cmd, params: params ?? null }));
+  if (!socket?.connected) throw new Error("连接未就绪");
+  socket.emit("cmd", { cmd, params: params ?? null });
 }
 
 /**
- * 调一个身体的操作并等回执。
+ * 调一个命令并等回执。
  *
- * `op` 是 `runtime/ops.mjs` 里登记过的名字，`params` 是一个普通对象。这条路径
- * 在页面全量迁到事件之前先留着。
+ * 过渡路径：页面全量迁到事件之后删掉。
  */
-export async function call(op, params) {
+export async function call(cmd, params) {
   if (!(await connect())) throw new Error("连不上身体，稍后重试");
-  const socket = source;
-  if (!socket || socket.readyState !== 1) throw new Error("连接未就绪");
+  if (!socket?.connected) throw new Error("连接未就绪");
   return new Promise((resolve, reject) => {
-    const id = ++seq;
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error("操作超时：" + op));
-    }, 30000);
-    pending.set(id, { resolve, reject, timer });
-    try {
-      socket.send(JSON.stringify({ id, op, params: params ?? null }));
-    } catch (error) {
+    const timer = setTimeout(() => reject(new Error("命令超时：" + cmd)), 30000);
+    socket.emit("cmd", { cmd, params: params ?? null }, (reply) => {
       clearTimeout(timer);
-      pending.delete(id);
-      reject(error);
-    }
+      if (!reply || reply.ok === false) {
+        const error = new Error(reply?.error?.message ?? "命令失败");
+        error.code = reply?.error?.code ?? "CMD_FAILED";
+        error.field = reply?.error?.field ?? null;
+        reject(error);
+        return;
+      }
+      resolve(reply.data ?? null);
+    });
   });
 }
 
@@ -208,8 +188,6 @@ export function onEvent(type, handler) {
 
 /**
  * 走壳：只有身体做不了的事才用（恢复定时检查这类宿主操作）。
- *
- * 这条路径会先把 runtimeId 清掉，保证后面再建长连时重新问一次。
  */
 export async function shell(path, init) {
   const response = await hana.api.fetch(path, init);

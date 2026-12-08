@@ -82,44 +82,13 @@ const readJson = (req) =>
     req.on("error", () => resolve(null));
   });
 
-import { acceptWebSocket, isWebSocketUpgrade } from "./ws.mjs";
+import { Server as SocketServer } from "socket.io";
 import { resolveOp } from "./ops.mjs";
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   const route = url.pathname.replace(/\/+$/, "") || "/";
   const method = String(req.method ?? "GET").toUpperCase();
-
-  // 事件长连：页面直连这里，不再经壳轮询。页面刷新、身体重起都会重连一次。
-  if (method === "GET" && route === "/events/stream") {
-    res.writeHead(200, {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-store",
-      connection: "keep-alive",
-    });
-    res.write(": connected\n\n");
-    const off = body.subscribeEvents((type, payload) => {
-      try {
-        res.write("data: " + JSON.stringify({ type, payload }) + "\n\n");
-      } catch {
-        // 写失败说明客户端已经走了，close 会收尾。
-      }
-    });
-    const beat = setInterval(() => {
-      try {
-        res.write(": ping\n\n");
-      } catch {
-        // 同上。
-      }
-    }, 15000);
-    if (typeof beat.unref === "function") beat.unref();
-    // 听 res 而不是 req：GET 的请求体在请求头读完时就结束了，req 上的 close 会立刻触发。
-    res.on("close", () => {
-      clearInterval(beat);
-      off();
-    });
-    return;
-  }
 
   const payload = method === "POST" || method === "PUT" || method === "PATCH" ? await readJson(req) : null;
   try {
@@ -131,43 +100,41 @@ const server = http.createServer(async (req, res) => {
 });
 
 /**
- * 事件长连的 WebSocket 入口。
+ * 事件长连：一条连接既收推送也发命令。
  *
- * 宿主把 `_runtime/<runtimeId>/*` 的升级请求透传到这里，所以页面能一条连接收全部
- * 推送，不必再为每帧发一次 HTTP。上行先留着不用（阶段一只要下行）。
+ * socket.io 接管握手、心跳与重连；宿主把 `_runtime/<runtimeId>/events/stream`
+ * 的请求透传到这个进程，页面不必自己维护这些。
  */
-server.on("upgrade", (req, socket, head) => {
-  const url = new URL(req.url ?? "/", "http://127.0.0.1");
-  const route = url.pathname.replace(/\/+$/, "") || "/";
-  if (!isWebSocketUpgrade(req) || route !== "/events/stream") {
-    socket.destroy();
-    return;
-  }
+const io = new SocketServer(server, {
+  path: "/events/stream",
+  serveClient: false,
+  // 只走 WS：经代理转发 polling 的多次往返没有意义。
+  transports: ["websocket"],
+});
 
-  let off = () => {};
-  let beat = null;
-  let client = null;
+io.on("connection", (socket) => {
+  const off = body.subscribeEvents((type, payload) => {
+    socket.emit(type, payload);
+  });
+
+  // 连上先给一份快照：页面首屏不必再发一串请求。
+  socket.emit("snapshot", body.snapshot());
 
   /**
    * 上行：一条命令，结果按事件推回去。
    *
-   * 页面不按 id 等回执：成功走 `emits` 指定的事件（与主动推送同一套处理，
-   * 到两次也不会出问题），失败走 `command.failed`。
+   * 成功走 ops 表里的 `emits`（与主动推送同一套处理，到两次也不会出问题），
+   * 失败走 `command.failed`。
    */
-  const handleMessage = async (text) => {
-    let message = null;
-    try {
-      message = JSON.parse(text);
-    } catch {
-      return;
-    }
-    const cmd = String(message.cmd ?? message.op ?? "");
-    const params = message.params ?? null;
-
-    const failWith = (code, message) => {
-      client?.send(
-        JSON.stringify({ type: "command.failed", payload: { cmd, error: { code, message } } }),
-      );
+  socket.on("cmd", async (message, ack) => {
+    const cmd = String(message?.cmd ?? "");
+    const params = message?.params ?? null;
+    const respond = (reply) => {
+      if (typeof ack === "function") ack(reply);
+    };
+    const failWith = (code, text) => {
+      socket.emit("command.failed", { cmd, error: { code, message: text } });
+      respond({ ok: false, error: { code, message: text } });
     };
 
     const call = resolveOp(cmd, params);
@@ -194,44 +161,17 @@ server.on("upgrade", (req, socket, head) => {
       const data = payload && typeof payload === "object" ? { ...payload } : {};
       if (data && typeof data === "object") delete data.ok;
       // 事件是主路：页面订阅它更新状态，与主动推送同一套处理。
-      if (call.emits) {
-        client?.send(
-          JSON.stringify({ type: call.emits, payload: { ...call.echo, ...data } }),
-        );
-      }
-      // 带了 id 的老路径仍旧给一份回执，页面迁到纯事件后就能删掉。
-      if (message.id !== undefined && message.id !== null) {
-        client?.send(JSON.stringify({ id: message.id, ok: true, data }));
-      }
+      if (call.emits) socket.emit(call.emits, { ...call.echo, ...data });
+      // 带了 ack 的调用方顺手给一份回执，页面迁到纯事件后就不需要了。
+      respond({ ok: true, data });
     } catch (error) {
       failWith("CMD_FAILED", String(error?.message ?? error));
     }
-  };
-
-  client = acceptWebSocket(req, socket, head, {
-    onText: (text) => {
-      void handleMessage(text);
-    },
-    onClose: () => {
-      if (beat) clearInterval(beat);
-      beat = null;
-      off();
-    },
   });
-  if (!client) return;
 
-  off = body.subscribeEvents((type, payload) => {
-    client.send(JSON.stringify({ type, payload }));
+  socket.on("disconnect", () => {
+    off();
   });
-  // 连上先给一份快照：页面首屏不必再发一串请求。
-  try {
-    client.send(JSON.stringify({ type: "snapshot", payload: body.snapshot() }));
-  } catch {
-    // 写失败就当对端已经走了，close 会收尾。
-  }
-  // 心跳用 WS 的 ping 帧：中间有一层宿主代理，空闲连接被回收时能尽早发现。
-  beat = setInterval(() => client.ping(), 15000);
-  if (typeof beat.unref === "function") beat.unref();
 });
 
 server.listen(port, "127.0.0.1", () => {
