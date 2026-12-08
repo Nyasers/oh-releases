@@ -8,6 +8,7 @@
   "icon": "icon.svg",
   "minAppVersion": "1.1.7-beta",
   "capabilities": [
+    "app/events.emit",
     "app/tasks.manage",
     "app/notifications.show",
     "app/runtime.execute",

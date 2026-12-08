@@ -433,6 +433,34 @@ export function createBody({ dataDir, downloads, milky }) {
    * 定时器。这个循环只在有任务在等的时候跑，没任务就停。
    */
   const watchers = new Map();
+
+  /**
+   * 下载进度事件。
+   *
+   * 页面靠它把进度条动起来，而不是每 600 毫秒拉一次全量快照。一次下载每秒可能
+   * 回调十几次，直接推会把事件通道打满，所以按「百分比变了」且不久于 200 毫秒
+   * 才发一帧，页面只处理真的动了的那几次。
+   */
+  const lastProgress = new Map();
+  function publishDownloadProgress(key, item) {
+    const now = Date.now();
+    const total = Number(item?.total) || 0;
+    const done = Number(item?.done) || 0;
+    const percent = total > 0 ? Math.floor((done / total) * 100) : null;
+    const prev = lastProgress.get(key);
+    if (prev) {
+      if (now - prev.at < 200) return;
+      if (percent !== null && percent === prev.percent && now - prev.at < 1000) return;
+    }
+    lastProgress.set(key, { at: now, percent });
+    publish("oh-releases:download-progress", {
+      key,
+      done,
+      total,
+      percent,
+      speed: Number(item?.speed) || 0,
+    });
+  }
   let syncTimer = null;
   let syncing = false;
 
@@ -483,6 +511,7 @@ export function createBody({ dataDir, downloads, milky }) {
             speed: item.speed ?? undefined,
             mode: "parallel",
           });
+          publishDownloadProgress(key, item);
         },
       });
     });
@@ -701,6 +730,7 @@ export function createBody({ dataDir, downloads, milky }) {
             error: failureText,
           });
         }
+        lastProgress.delete(key);
         publish("oh-releases:download", {
           state: ok ? "completed" : "failed",
           tag,
@@ -719,6 +749,7 @@ export function createBody({ dataDir, downloads, milky }) {
         };
       } catch (error) {
         jobs.failDownload(key, error);
+        lastProgress.delete(key);
         publish("oh-releases:download", {
           state: "failed",
           tag,

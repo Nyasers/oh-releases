@@ -1004,12 +1004,12 @@ function ReleasesCard() {
     };
   }, [status, loadState, loadPage, mergeList]);
 
-  /*
-   * 下载进行中时定时拉一次状态。
+  /**
+   * 下载进度。
    *
-   * 进度是服务端内存里的计数（jobs.progressDownload 写入），前端不会自己知道，
-   * 而 loadState 只在明确动作后才调，所以不轮询就只能看到开始时的 0% 和
-   * 结束时的“已完成”，中间那段永远是空的。
+   * 进度是服务端内存里的计数（jobs.progressDownload 写入）。有事件通道时由
+   * oh-releases:download-progress 推过来，这里只当兵底；通道不可用时（没授权、
+   * 或者事件在页面没打开时发掉了）才回到 600 毫秒那种密度。
    *
    * 只在真有未完成的下载时转，没下载时完全不占轮询。
    */
@@ -1041,8 +1041,10 @@ function ReleasesCard() {
         clearInterval(timer);
         return;
       }
+      // 事件通道在时，进度由 oh-releases:download-progress 推过来，这里只做兵底；
+      // 通道不可用（没授权、或事件在页面外面发掉了）才回到 600 毫秒那种密度。
       loadState().catch(() => {});
-    }, 600);
+    }, eventsLiveRef.current ? 5000 : 600);
 
     return () => {
       stopped = true;
@@ -1233,7 +1235,7 @@ function ReleasesCard() {
         .catch(() => {
           // 拉不到就先不更新：下一拍再试，不把状态判死。
         });
-    }, 2500);
+    }, eventsLiveRef.current ? 10000 : 2500);
     return () => clearInterval(timer);
   }, [currentTag, currentDetail, applyUploadRows]);
 
@@ -1309,11 +1311,43 @@ function ReleasesCard() {
    * 轮询留着只当兵底：事件通道不可用、或者事件在页面没打开时发掉了，还能靠它
    * 把状态拉齐（见下一个 effect）。
    */
+  /** 事件通道能不能用：订阅成功就说明能用，轮询据此决定是兵底还是主路。 */
+  const eventsLiveRef = React.useRef(false);
+
+  /** 下载进度：事件只带进度，按 key 合进本地快照，不重拉整份状态。 */
+  const applyDownloadProgress = React.useCallback((payload) => {
+    const key = String(payload?.key ?? "");
+    if (!key) return;
+    setAppState((prev) => {
+      if (!prev || !Array.isArray(prev.downloads)) return prev;
+      let touched = false;
+      const downloads = prev.downloads.map((row) => {
+        if (!row || row.key !== key) return row;
+        touched = true;
+        return {
+          ...row,
+          done: Number(payload.done) || 0,
+          total: Number(payload.total) || Number(row.total) || 0,
+          speed: Number(payload.speed) || 0,
+        };
+      });
+      return touched ? { ...prev, downloads } : prev;
+    });
+  }, []);
+
+  /** 未读：事件只带一个数，换掉 count，其余字段留着。 */
+  const applyUnreadEvent = React.useCallback((payload) => {
+    const count = Number(payload?.unread);
+    if (!Number.isFinite(count)) return;
+    setUnread((prev) => ({ ...prev, count }));
+  }, []);
+
   React.useEffect(() => {
     const offs = [];
     const subscribe = (type, handler) => {
       try {
         offs.push(hana.appEvents.on(type, handler));
+        eventsLiveRef.current = true;
       } catch {
         // 事件通道不可用：靠下面的兵底轮询。
       }
@@ -1328,6 +1362,10 @@ function ReleasesCard() {
         .catch(() => {});
     });
     subscribe("oh-releases:download", () => loadState());
+    // 进度：事件带 done/total/speed，直接改那一行，不重拉整份状态。
+    subscribe("oh-releases:download-progress", (payload) => applyDownloadProgress(payload));
+    // 未读：定时检查入库新版本时推一次，页面不用自己守哨兵。
+    subscribe("oh-releases:activity", (payload) => applyUnreadEvent(payload));
     // 发群进度只改附件行的状态，不重拉详情：后端每 2 秒推一次，整份重拉太奢侈。
     subscribe("oh-releases:group-upload", (payload) => applyUploadEvent(payload));
     subscribe("oh-releases:release", () => {
@@ -1346,7 +1384,7 @@ function ReleasesCard() {
         }
       }
     };
-  }, [loadState, loadPage, mergeList, applyUploadEvent]);
+  }, [loadState, loadPage, mergeList, applyUploadEvent, applyDownloadProgress, applyUnreadEvent]);
 
   /**
    * 当前版本换了、手头却没有它的详情时去取。
@@ -1395,9 +1433,11 @@ function ReleasesCard() {
       mergeList(page.items, page.total);
     };
 
+    // 事件通道在时这一拍只是兵底（新版本已经由事件推过来了），放宽到一分钟；
+    // 没有通道时保持十秒。
     const timer = setInterval(() => {
       void tick();
-    }, SENTINEL_MS);
+    }, eventsLiveRef.current ? 60000 : SENTINEL_MS);
     const onVisibility = () => {
       if (document.visibilityState === "visible") void tick();
     };

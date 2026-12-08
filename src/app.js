@@ -41,8 +41,9 @@ import {
   sweepEndpointSchedules,
 } from "./lib/host-schedule.js";
 
-/** 事件的取件间隔：两秒够快，又不至于把身体叫起来干活太频繁。 */
+/** 事件的取件间隔：有事件就密，闲着就疏。 */
 const EVENT_POLL_MS = 2000;
+const EVENT_IDLE_POLL_MS = 10000;
 
 function messageOf(error) {
   if (!error) return "未知错误";
@@ -160,7 +161,10 @@ export default defineApp(async (sdk) => {
       return;
     }
     if (type === "activity") {
-      await syncActivity(Number(payload.unread) || 0);
+      const unread = Number(payload.unread) || 0;
+      await syncActivity(unread);
+      // 未读也推给页面：拿到授权后，页面不用再自己守着哨兵轮询。
+      emitEvent("oh-releases:activity", { unread });
       return;
     }
     emitEvent(type, payload);
@@ -190,6 +194,7 @@ export default defineApp(async (sdk) => {
 
   let pumping = false;
   let pumpTimer = null;
+  let pumpDelay = EVENT_POLL_MS;
 
   async function pumpEvents() {
     if (pumping) return;
@@ -198,17 +203,24 @@ export default defineApp(async (sdk) => {
       const out = await callBody("/events", { timeoutMs: 8000 });
       const events = Array.isArray(out.payload?.events) ? out.payload.events : [];
       for (const event of events) await handleEvent(event);
+      // 取到事件说明还在动（下载进度、回填、发群都靠这拍带出去），保持密的那档。
+      pumpDelay = events.length > 0 ? EVENT_POLL_MS : EVENT_IDLE_POLL_MS;
     } catch {
-      // 身体还没起来、或在重载中：下一拍再看，不在这里吵。
+      // 身体还没起来、或在重载中：下一拍再密一点试。
+      pumpDelay = EVENT_POLL_MS;
     } finally {
       pumping = false;
     }
   }
 
-  pumpTimer = setInterval(() => {
-    void pumpEvents();
-  }, EVENT_POLL_MS);
-  if (typeof pumpTimer.unref === "function") pumpTimer.unref();
+  const schedulePump = () => {
+    pumpTimer = setTimeout(() => {
+      void pumpEvents().then(schedulePump);
+    }, pumpDelay);
+    if (typeof pumpTimer.unref === "function") pumpTimer.unref();
+  };
+
+  schedulePump();
 
   // ------------------------------------------------------------ 任务 handler
 

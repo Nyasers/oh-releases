@@ -26,10 +26,13 @@ const POLL_MS = 1000;
 /**
  * 没任务时的刷新间隔。
  *
- * 下载是从版本页发起的，本页没有事件可听，只能靠轮询发现新任务。
+ * 下载是从版本页发起的，本页没有事件可听时只能靠轮询发现新任务。
  * 两秒一次、一次只读内存快照，开销可以忽略。
  */
 const IDLE_POLL_MS = 2000;
+
+/** 事件通道能用时的空闲刷新间隔：新任务由事件叫醒，这里只为兵底。 */
+const IDLE_FALLBACK_MS = 15000;
 
 /**
  * 总连接数的档位：1、2、4、8 … 1024。
@@ -510,6 +513,44 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     }
   }, []);
 
+  /** 事件通道能不能用：订阅成功就说明能用，轮询据此决定是兵底还是主路。 */
+  const eventsLiveRef = React.useRef(false);
+
+  /** 事件叫醒的重拉：下载进度一秒能来好几帧，这里压到 600 毫秒一次。 */
+  const lastWakeRef = React.useRef(0);
+  const wake = React.useCallback(() => {
+    const now = Date.now();
+    if (now - lastWakeRef.current < 600) return;
+    lastWakeRef.current = now;
+    void load();
+  }, [load]);
+
+  /** 下载/发群的事件都在这里叫醒：从别的视图发起任务也能立刻看到。 */
+  React.useEffect(() => {
+    const offs = [];
+    for (const type of [
+      "oh-releases:download",
+      "oh-releases:download-progress",
+      "oh-releases:group-upload",
+    ]) {
+      try {
+        offs.push(hana.appEvents.on(type, wake));
+        eventsLiveRef.current = true;
+      } catch {
+        // 通道不可用：靠下面的轮询。
+      }
+    }
+    return () => {
+      for (const off of offs) {
+        try {
+          off();
+        } catch {
+          // 已经解绑。
+        }
+      }
+    };
+  }, [wake]);
+
   React.useEffect(() => {
     load();
   }, [load]);
@@ -526,22 +567,23 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
    * 轮询。
    *
    * 不能只在「有任务在跑」时轮询：下载已完成、页面停在旧的空列表上，
-   * 之后从版本页又发起一个下载，这里就永远发现不了。而下载是**在别的视图**
-   * 发起的，本页面没有事件可听。
+   * 之后从版本页又发起一个下载，这里就得自己发现。事件通道会叫醒它（见上面的
+   * 订阅），轮询只当兵底；通道不可用时才回到两秒这种密度。
    *
-   * 所以：有活跃任务时快轮询（速度要跟得上），没有时慢轮询（只为发现新任务）。
-   * 慢轮询的代价很小：一次 /downloads 只是读内存快照。
+   * 所以：有活跃任务时快轮询（速度要跟得上），没有时慢轮询。慢轮询的代价
+   * 很小：一次 /downloads 只是读内存快照。
    */
   const hasActive =
     (data?.downloads ?? []).some((item) => ACTIVE_STATES.has(item.state)) ||
     uploads.some((item) => ACTIVE_UPLOAD_STATES.has(item.state));
   React.useEffect(() => {
     if (!active) return undefined;
+    const idle = eventsLiveRef.current ? IDLE_FALLBACK_MS : IDLE_POLL_MS;
     const timer = setInterval(
       () => {
         load();
       },
-      hasActive ? POLL_MS : IDLE_POLL_MS,
+      hasActive ? POLL_MS : idle,
     );
     return () => clearInterval(timer);
   }, [active, hasActive, load]);

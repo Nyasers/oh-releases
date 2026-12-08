@@ -87,7 +87,9 @@ pnpm run install:local  # 装进本机宿主
 | 权限 | 用途 |
 |---|---|
 | `app/tools.expose-to-model` | 向模型暴露“检查更新”“列版本”两个工具 |
+| `app/events.emit` | 把入库、下载进度、未读、发群进度推给页面，页面不用自己轮询 |
 | `app/tasks.manage` | 定时轮询计划（没这个权限计划不会触发） |
+| `app/services.call` | 问 HanaMilky 的协议端入口、发群文件 |
 | `app/notifications.show` | 新版通知，只收 `{title, body}` |
 | `app/runtime.execute` | 启动任何受管运行时的前置条件 |
 | `app/runtime.local-machine` | 下载器要脱离文件系统隔离，才能写任意目录（不限 dataDir） |
