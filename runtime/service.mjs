@@ -123,18 +123,15 @@ io.on("connection", (socket) => {
   /**
    * 上行：一条命令，结果按事件推回去。
    *
-   * 成功走 ops 表里的 `emits`（与主动推送同一套处理，到两次也不会出问题），
-   * 失败走 `command.failed`。
+   * 成功走 ops 表里的 `emits`（与主动推送同一套处理，到两次也不会出问题）；
+   * 没登记 emits 的动作（起下载、发群、改连接池这类）就用命令名当事件名。
+   * 失败一律 `command.failed`。
    */
-  socket.on("cmd", async (message, ack) => {
+  socket.on("cmd", async (message) => {
     const cmd = String(message?.cmd ?? "");
     const params = message?.params ?? null;
-    const respond = (reply) => {
-      if (typeof ack === "function") ack(reply);
-    };
     const failWith = (code, text) => {
       socket.emit("command.failed", { cmd, error: { code, message: text } });
-      respond({ ok: false, error: { code, message: text } });
     };
 
     const call = resolveOp(cmd, params);
@@ -157,13 +154,9 @@ io.on("connection", (socket) => {
         failWith(error.code ?? "CMD_FAILED", error.message ?? "命令失败");
         return;
       }
-      // 身体各路由的回包自带 ok:true，与事件层重复；剥掉，只留数据。
-      const data = payload && typeof payload === "object" ? { ...payload } : {};
-      if (data && typeof data === "object") delete data.ok;
-      // 事件是主路：页面订阅它更新状态，与主动推送同一套处理。
-      if (call.emits) socket.emit(call.emits, { ...call.echo, ...data });
-      // 带了 ack 的调用方顺手给一份回执，页面迁到纯事件后就不需要了。
-      respond({ ok: true, data });
+      // 回执与主动推送走同一条通路：有 emits 的用语义事件名，其余用命令名。
+      const data = payload && typeof payload === "object" ? payload : {};
+      socket.emit(call.emits ?? cmd, { ...call.echo, ...data });
     } catch (error) {
       failWith("CMD_FAILED", String(error?.message ?? error));
     }

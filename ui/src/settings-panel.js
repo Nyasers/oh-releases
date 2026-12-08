@@ -9,7 +9,7 @@ import {
   SettingsStack,
 } from "@hana/app-sdk/components";
 import { Busy, Button, Select, Switch, Tabs, TextInput } from "./m3.js";
-import { call, shell } from "./bridge.js";
+import { request, shell } from "./bridge.js";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
 
 /**
@@ -24,7 +24,7 @@ import { assetGroupOf, stripVersion } from "./asset-display.js";
 const h = React.createElement;
 
 function putSettings(payload) {
-  return call("settings.update", payload);
+  return request("settings.update", payload);
 }
 
 // ---------------------------------------------------------------- 小工具
@@ -487,7 +487,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMi
     if (folders.groupId === currentId && folders.items.length) return;
     let alive = true;
     setFolders((prev) => ({ ...prev, groupId: currentId, loading: true, error: null }));
-    call("group.info", { group: currentId })
+    request("group.info", { group: currentId })
       .then((payload) => {
         if (!alive) return;
         setFolders({
@@ -514,13 +514,13 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMi
     setPushing(true);
     setPushNote(null);
     try {
-      const page = await call("releases.page", { limit: 1, offset: 0 });
+      const page = await request("releases.page", { limit: 1, offset: 0 });
       const latest = Array.isArray(page?.items) ? page.items[0] : null;
       if (!latest) {
         setPushNote("库里还没有任何版本，先跑一次检查。");
         return;
       }
-      await call("group.upload", { tag: latest.tag, part });
+      await request("group.upload", { tag: latest.tag, part });
       setPushNote(
         part === "summary"
           ? "已把 " + latest.tag + " 的摘要卡发到群里。"
@@ -788,7 +788,7 @@ export function SettingsPanel({ onSaved, refreshNonce, initialSettings }) {
     if (!isSoft) setLoading(true);
     setLoadError(null);
     try {
-      const payload = await call("settings.get");
+      const payload = await request("settings.get");
       applyServerSettings(payload);
     } catch (error) {
       setLoadError(error);
@@ -983,7 +983,7 @@ export function SettingsPanel({ onSaved, refreshNonce, initialSettings }) {
   const refreshGroups = React.useCallback(async () => {
     setGroupRefreshing(true);
     try {
-      const payload = await call("group.info", { refresh: 1 });
+      const payload = await request("group.info", { refresh: 1 });
       setGroupService(payload);
     } catch (error) {
       setGroupService({

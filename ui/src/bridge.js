@@ -9,6 +9,8 @@
  */
 import { hana } from "@hana/app-sdk/ui";
 import { io } from "socket.io-client";
+// 命令表与身体共用一份，免得页面与身体对不上命令名／事件名。
+import { OPS } from "../../runtime/ops.mjs";
 
 /** 当前的挂载前缀，例如 `_runtime/<runtimeId>`。 */
 let prefix = "";
@@ -133,43 +135,55 @@ async function connect() {
 }
 
 /**
- * 发一条命令，不等回执。
+ * 发一条命令，等它对应的那条事件回来。
  *
- * 结果按事件推回来（事件名见 `runtime/ops.mjs` 的 `emits`），失败是一条
- * `command.failed`。页面订阅这些事件更新状态。
- */
-export async function command(cmd, params) {
-  if (!(await connect())) throw new Error("连不上身体，稍后重试");
-  if (!socket?.connected) throw new Error("连接未就绪");
-  socket.emit("cmd", { cmd, params: params ?? null });
-}
-
-/**
- * 调一个命令并等回执。
+ * 没有 ack：服务端成功就推 `emits` 里的事件（没登记 emits 的用命令名），
+ * 失败推 `command.failed`。这里只把「等一次事件」包成 Promise。
  *
- * 过渡路径：页面全量迁到事件之后删掉。
+ * 事件与主动推送同源，所以可能会提前被一条主动推送叫醒；同一条数据到两次
+ * 不会出问题，这是整套设计的前提。
  */
-export async function call(cmd, params) {
+export async function request(cmd, params, timeoutMs = 30000) {
+  const expect = OPS[String(cmd ?? "")]?.emits ?? String(cmd ?? "");
   if (!(await connect())) throw new Error("连不上身体，稍后重试");
   if (!socket?.connected) throw new Error("连接未就绪");
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("命令超时：" + cmd)), 30000);
-    socket.emit("cmd", { cmd, params: params ?? null }, (reply) => {
+    let settled = false;
+    const cleanups = [];
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      if (!reply || reply.ok === false) {
-        const error = new Error(reply?.error?.message ?? "命令失败");
-        error.code = reply?.error?.code ?? "CMD_FAILED";
-        error.field = reply?.error?.field ?? null;
-        reject(error);
-        return;
-      }
-      resolve(reply.data ?? null);
-    });
+      for (const off of cleanups) off();
+      fn(value);
+    };
+    const timer = setTimeout(() => finish(reject, new Error("命令超时：" + cmd)), timeoutMs);
+    cleanups.push(
+      once(expect, (payload) => finish(resolve, payload)),
+      once("command.failed", (payload) => {
+        if (String(payload?.cmd ?? "") !== String(cmd)) return;
+        const error = new Error(payload?.error?.message ?? "命令失败");
+        error.code = payload?.error?.code ?? "CMD_FAILED";
+        error.field = payload?.error?.field ?? null;
+        finish(reject, error);
+      }),
+    );
+    socket.emit("cmd", { cmd, params: params ?? null });
   });
 }
 
+/** 挂一个一次性监听；返回注销函数。 */
+function once(type, handler) {
+  const set = listeners.get(type) ?? new Set();
+  set.add(handler);
+  listeners.set(type, set);
+  return () => {
+    set.delete(handler);
+    if (set.size === 0) listeners.delete(type);
+  };
+}
+
 /**
- * 订阅一条后端事件。
  *
  * 返回 `{ off, ready }`：`ready` 在长连真的建起来之后才变真。
  */

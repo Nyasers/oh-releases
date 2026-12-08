@@ -19,7 +19,7 @@ import "./downloads.css";
 import "./releases.css";
 import "./material.css";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
-import { call, onEvent } from "./bridge.js";
+import { request, onEvent } from "./bridge.js";
 import { SettingsPanel } from "./settings-panel.js";
 import { TasksPanel } from "./downloads-panel.js";
 
@@ -728,7 +728,7 @@ function ReleasesCard() {
 
   const loadState = React.useCallback(async () => {
     if (stateInFlight.current) return stateInFlight.current;
-    const task = call("state.get");
+    const task = request("state.get");
     stateInFlight.current = task;
     task.then(
       (next) => {
@@ -749,7 +749,7 @@ function ReleasesCard() {
 
   const loadPage = React.useCallback(async () => {
     if (pageInFlight.current) return pageInFlight.current;
-    const task = call("releases.page", { limit: FETCH_LIMIT, offset: 0 });
+    const task = request("releases.page", { limit: FETCH_LIMIT, offset: 0 });
     pageInFlight.current = task;
     task.then(
       () => {
@@ -786,7 +786,7 @@ function ReleasesCard() {
       const pending = inflightRef.current.get(tag);
       if (pending) return pending;
     }
-    const request = call("releases.get", { tag, ...(force ? { refresh: 1 } : {}) })
+    const task = request("releases.get", { tag, ...(force ? { refresh: 1 } : {}) })
       .then((detail) => {
         detailsRef.current = { ...detailsRef.current, [tag]: detail };
         setDetails(detailsRef.current);
@@ -812,7 +812,7 @@ function ReleasesCard() {
     setError(null);
     setNotice(null);
     try {
-      const [page, state] = await Promise.all([loadPage(), call("state.get")]);
+      const [page, state] = await Promise.all([loadPage(), request("state.get")]);
       setList({ items: page.items ?? [], total: page.total ?? 0, offset: 0 });
       setAppState(state);
       // 哨兵的基线：这一次列表与库里的版本数已经对齐，下一次发现不同才是“库变了”。
@@ -961,51 +961,33 @@ function ReleasesCard() {
   }, []);
 
   /**
-   * 每次打开页面都跑一次回填。
+   * 回填的尾巴由事件补，页面不主动跑。
    *
-   * 库里已有的版本是本地读（不发请求），没有的才去取 digest 并落库，所以这个
-   * 动作天然幂等：链完整时一遍下来只花一次状态查询。
-   *
-   * 首轮拉列表、然后**只等事件**：后端每入库一版推一次 oh-releases:backfill，
-   * 前端收到就查一次库。新增条目的节奏就等于回填的入库节奏，不多一层定时器。
-   * 定时器只在“事件通道完全不可用”时才上路，那时候只能靠它。
+   * 身体开机自己补历史（boot 里 startBackfillJob），每入库一版推一次
+   * oh-releases:backfill，列表与状态都跟着那条事件刷新。快照已经把首屏给全，
+   * 这里不再额外拉一遍；只有事件通道完全不可用时才退成定时自查。
    */
   React.useEffect(() => {
     if (status !== "ready") return undefined;
 
     let cancelled = false;
     let timer = null;
-    let stopped = false;
 
-    /** 兵底：只在事件没到时定期自查。 */
     const armFallback = () => {
-      if (cancelled || stopped) return;
+      if (cancelled) return;
       timer = setTimeout(async () => {
-        if (cancelled || stopped) return;
+        if (cancelled || eventsLiveRef.current) return;
         const state = await loadState();
-        if (cancelled || stopped) return;
+        if (cancelled || !state) return;
         if (state?.backfill?.state === "running") {
           const page = await loadPage();
-          if (!cancelled && !stopped) mergeList(page.items, page.total);
+          if (!cancelled && page) mergeList(page.items, page.total);
           armFallback();
         }
       }, FALLBACK_POLL_MS);
     };
 
-    /** 回填停下来之后收尾：把尾巴上的条目补齐，启定时检查。 */
-    const settle = async () => {
-      if (cancelled || stopped) return;
-      const page = await loadPage();
-      if (cancelled || stopped) return;
-      mergeList(page.items, page.total);
-      const state = await loadState();
-      if (cancelled || stopped) return;
-      if (state?.backfill?.state === "running") armFallback();
-    };
-
-    // 回填是身体开机自己跑的（boot 里 startBackfillJob），页面只负责把尾巴补齐。
-    // 事件通道也靠不住时，定时器才会自己上路。
-    settle();
+    armFallback();
 
     return () => {
       cancelled = true;
@@ -1133,7 +1115,7 @@ function ReleasesCard() {
     setChecking(true);
     setNotice(null);
     try {
-      const result = await call("check.run");
+      const result = await request("check.run");
       const fresh = result?.newVersions ?? [];
       if (result?.notModified) {
         setNotice("上游没有变化（304，零字节）。");
@@ -1169,7 +1151,7 @@ function ReleasesCard() {
       setDownloading((prev) => ({ ...prev, [key]: true }));
       setNotice(null);
       try {
-        const result = await call("download.start", { tag, name: asset.name });
+        const result = await request("download.start", { tag, name: asset.name });
         setNotice(
           result?.started === false
             ? asset.name + " 已经在下载。"
@@ -1239,7 +1221,7 @@ function ReleasesCard() {
     );
     if (!busy) return undefined;
     const timer = setInterval(() => {
-      call("group.uploads", { tag: currentTag })
+      request("group.uploads", { tag: currentTag })
         .then((payload) => applyUploadRows(currentTag, payload?.items))
         .catch(() => {
           // 拉不到就先不更新：下一拍再试，不把状态判死。
@@ -1253,7 +1235,7 @@ function ReleasesCard() {
     async (tag, asset) => {
       setNotice(null);
       try {
-        await call("group.upload", { tag, name: asset.name });
+        await request("group.upload", { tag, name: asset.name });
         setNotice("已重新排上 " + asset.name + "，传完会在群里说一声。");
         // 先本地标一步，那一行的丸子立刻回到“传中”，还顺手启动进度轮询。
         applyUploadEvent({ tag, name: asset.name, state: "preparing" });
@@ -1276,8 +1258,8 @@ function ReleasesCard() {
     setRetryingGroup(true);
     setNotice(null);
     try {
-      await call("group.upload", { tag: currentTag });
-      const rows = await call("group.uploads", { tag: currentTag });
+      await request("group.upload", { tag: currentTag });
+      const rows = await request("group.uploads", { tag: currentTag });
       applyUploadRows(currentTag, rows?.items);
       setNotice("已重新把这一版排上传，进度会自己更新。");
     } catch (err) {
@@ -1297,7 +1279,7 @@ function ReleasesCard() {
     setNotice(null);
     try {
       for (const asset of assets) {
-        await call("download.start", { tag: currentTag, name: asset.name });
+        await request("download.start", { tag: currentTag, name: asset.name });
       }
       setNotice("已排队下载 " + assets.length + " 个文件。", "ok");
     } catch (err) {
@@ -1499,7 +1481,7 @@ function ReleasesCard() {
     // 同一个 tag 只发一次：/state 每十秒回来一次，不能每跳一下都写库。
     if (seenSentRef.current === latestTag) return;
     seenSentRef.current = latestTag;
-    call("seen.mark")
+    request("seen.mark")
       .then((result) => {
         if (result?.unread) setUnread(result.unread);
       })

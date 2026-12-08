@@ -1,5 +1,5 @@
 import { hana } from "@hana/app-sdk/ui";
-import { call, onEvent } from "./bridge.js";
+import { request, onEvent } from "./bridge.js";
 import React from "react";
 import { EmptyState, ErrorState, Tooltip } from "@hana/app-sdk/components";
 import { Busy, Button, Tabs } from "./m3.js";
@@ -481,9 +481,9 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
   const load = React.useCallback(async () => {
     try {
       const [next, uploadPage] = await Promise.all([
-        call("downloads.list"),
+        request("downloads.list"),
         // 传群的任务读 App 自己的表；它读不到不该把下载一并砸了。
-        call("group.uploads", { pending: 1 }).catch(() => null),
+        request("group.uploads", { pending: 1 }).catch(() => null),
       ]);
       setData(next);
       if (uploadPage) setUploads(Array.isArray(uploadPage.items) ? uploadPage.items : []);
@@ -616,7 +616,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
       setPendingLimit(limit);
       setLimitBusy(true);
       try {
-        await call("downloads.pool", { limit });
+        await request("downloads.pool", { limit });
         await load();
       } catch (limitError) {
         setPendingLimit(null);
@@ -654,7 +654,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     async (item, action) => {
       setBusyKey(item.key);
       try {
-        await call("downloads.action", { key: item.key, action });
+        await request("downloads.action", { key: item.key, action });
         await load();
       } catch (actionError) {
         onToast?.(actionError.message, "error");
@@ -670,7 +670,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     async (item) => {
       setUploadBusy(item.tag + "/" + item.name);
       try {
-        await call("group.upload", { tag: item.tag, name: item.name });
+        await request("group.upload", { tag: item.tag, name: item.name });
         await load();
       } catch (retryError) {
         onToast?.(retryError.message, "error");
