@@ -1811,7 +1811,6 @@ export function createBody({ dataDir, downloads, milky }) {
           ok: true,
           enabled: groupUploadEnabled(currentSettings()),
           ...snapshot,
-          uploads: store.listGroupUploads(20),
         },
       };
     },
