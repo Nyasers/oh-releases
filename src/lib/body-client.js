@@ -17,6 +17,7 @@
  * 「文件层面的续传」，不是任务列表。页面看到的列表会清空——这是有意的取舍。
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import path from "node:path";
 
 /** 身体入口，相对 App 安装目录。 */
@@ -27,6 +28,25 @@ const READY_MARKER = "OH_RELEASES_READY";
 
 /** 候选端口。第一个被占就顺延，最多试这么多。 */
 const PORT_CANDIDATES = [46311, 46312, 46313, 46314, 46315];
+
+/**
+ * 端口上是否已经有人在听。
+ *
+ * 上一个壳遗留下来的身体可能还占着候选端口（宿主不认它，壳也不知道它的
+ * runtimeId）。这种端口起不了新进程，先探一下再决定，省得白等一轮就绪超时。
+ */
+function portBusy(port, timeoutMs = 500) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port, host: "127.0.0.1" });
+    const settle = (busy) => {
+      socket.destroy();
+      resolve(busy);
+    };
+    socket.setTimeout(timeoutMs, () => settle(false));
+    socket.once("connect", () => settle(true));
+    socket.once("error", () => settle(false));
+  });
+}
 
 /** 存运行时状态的文件，放在 dataDir 下。重启后先看看旧的那个还活着没有。 */
 const STATE_FILE = path.join(".runtime-tmp", "service.json");
@@ -184,6 +204,10 @@ async function ensureBody(sdk, dataDir) {
 
     let lastError = null;
     for (const port of PORT_CANDIDATES) {
+      if (await portBusy(port)) {
+        lastError = new Error("端口 " + port + " 已被占用");
+        continue;
+      }
       try {
         const info = await sdk.runtime.start({
           runtime: "node",
@@ -220,7 +244,10 @@ async function ensureBody(sdk, dataDir) {
         lastError = error;
         // 端口被占就试下一个；其他错误（授权缺失、入口不存在）换端口也没用。
         const message = String(error?.message ?? error);
-        if (!/EADDRINUSE|address already in use|port/i.test(message)) throw error;
+        if (/EADDRINUSE|address already in use/i.test(message)) continue;
+        // 起进程失败但端口已经有人在听：说明是别的进程占着，不是这次的入口有问题。
+        if (await portBusy(port)) continue;
+        throw error;
       }
     }
     throw lastError ?? new Error("身体起不来");
