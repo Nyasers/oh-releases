@@ -41,8 +41,9 @@ import {
   sweepEndpointSchedules,
 } from "./lib/host-schedule.js";
 
-/** 事件的取件间隔：有事件就密，闲着就疏。 */
+/** 事件的取件间隔：有进度就密，有事件就中，闲着就疏。 */
 const EVENT_POLL_MS = 2000;
+const EVENT_PROGRESS_POLL_MS = 300;
 const EVENT_IDLE_POLL_MS = 10000;
 
 function messageOf(error) {
@@ -203,8 +204,18 @@ export default defineApp(async (sdk) => {
       const out = await callBody("/events", { timeoutMs: 8000 });
       const events = Array.isArray(out.payload?.events) ? out.payload.events : [];
       for (const event of events) await handleEvent(event);
-      // 取到事件说明还在动（下载进度、回填、发群都靠这拍带出去），保持密的那档。
-      pumpDelay = events.length > 0 ? EVENT_POLL_MS : EVENT_IDLE_POLL_MS;
+      // 下载进度是最密的一路：它来了就把下一拍压到 300 毫秒，进度条才不一格一格跳。
+      // 这是壳到身体这段的上限（runtime.fetch 单次不超 30 秒），页面那侧不用再轮询。
+      const hasProgress = events.some(
+        (event) =>
+          event?.type === "oh-releases:download-progress" ||
+          (event?.type === "oh-releases:download" && event?.payload?.state === "started"),
+      );
+      pumpDelay = hasProgress
+        ? EVENT_PROGRESS_POLL_MS
+        : events.length > 0
+          ? EVENT_POLL_MS
+          : EVENT_IDLE_POLL_MS;
     } catch {
       // 身体还没起来、或在重载中：下一拍再密一点试。
       pumpDelay = EVENT_POLL_MS;

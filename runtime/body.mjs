@@ -633,6 +633,9 @@ export function createBody({ dataDir, downloads, milky }) {
       };
     }
 
+    // 开始也报一声：页面立刻把这一行挂出来，壳也能据此把取事件的间隔收紧。
+    publish("oh-releases:download", { state: "started", tag, name: asset.name, source });
+
     const done = (async () => {
       try {
         const target = safeFileName(asset.name);
