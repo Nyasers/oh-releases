@@ -169,11 +169,22 @@ export function createBody({ dataDir, downloads, milky }) {
   };
 
   /** 写一条对外事件。壳按拍取走，通知与卡片都由它驱动。 */
+  /** 长连订阅者：页面直连 /events/stream 时挂在这里。 */
+  const streamClients = new Set();
+
   const publish = (type, payload) => {
     try {
       store.appendEvent(type, payload);
     } catch (error) {
       logWarn("事件没写进库：" + messageOf(error));
+    }
+    // 库是给「壳重启后补历史」用的，长连客户端要的是此刻这一条。
+    for (const client of streamClients) {
+      try {
+        client(type, payload);
+      } catch {
+        // 一个客户端挂了不该影响别人。
+      }
     }
   };
 
@@ -1337,6 +1348,22 @@ export function createBody({ dataDir, downloads, milky }) {
     };
   }
 
+  /**
+   * 下载任务的一份快照。
+   *
+   * 两个来源各有各的用处：账簿（jobs）记得住已经下完、重启后还在的条目；
+   * 下载服务（downloads）只知道这一进程里的活任务，但它有连接数、分片布局和
+   * 实时的 waiting 状态。页面上「这个附件下过没有」看账簿，「现在传到哪了」
+   * 看服务，所以对外只给一份合并过的，不让两个视图各看各的。
+   */
+  function downloadsSnapshot(live) {
+    const active = new Map((live?.downloads ?? []).map((row) => [row.key, row]));
+    return jobs.listDownloads().map((row) => {
+      const now = active.get(row.key);
+      return now ? { ...row, ...now } : row;
+    });
+  }
+
   function stateSnapshot() {
     const settings = currentSettings();
     const lastCheckRaw = store.getState(STATE_LAST_CHECK_AT, null);
@@ -1354,7 +1381,7 @@ export function createBody({ dataDir, downloads, milky }) {
         absent: store.listAbsent().length,
       },
       backfill: jobs.backfillSnapshot(),
-      downloads: jobs.listDownloads(),
+      downloads: downloadsSnapshot(downloads.status()),
       autoRetrying: retryQueue.size,
       settings: {
         pollIntervalSec: settings.pollIntervalSec,
@@ -1613,7 +1640,7 @@ export function createBody({ dataDir, downloads, milky }) {
      */
     async "GET /downloads"() {
       const snapshot = downloads.status();
-      const list = snapshot.downloads ?? [];
+      const list = downloadsSnapshot(snapshot);
       const totalSpeed = list.reduce((sum, d) => sum + (Number(d.speed) || 0), 0);
       return { status: 200, payload: { ok: true, available: true, pool: snapshot.pool, downloads: list, totalSpeed } };
     },
@@ -1908,6 +1935,11 @@ export function createBody({ dataDir, downloads, milky }) {
     boot,
     store,
     jobs,
+    /** 页面直连事件长连时挂上来；返回退订。 */
+    subscribeEvents(listener) {
+      streamClients.add(listener);
+      return () => streamClients.delete(listener);
+    },
     /** 上游拒绝凭证或连不上时，让下次重新问壳要入口。 */
     markEndpointStale,
     /** 出口状态：给 /health 与壳的巡检用。 */

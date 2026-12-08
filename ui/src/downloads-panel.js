@@ -1,4 +1,5 @@
 import { hana } from "@hana/app-sdk/ui";
+import { api, bodyApi, onEvent } from "./bridge.js";
 import React from "react";
 import { EmptyState, ErrorState, Tooltip } from "@hana/app-sdk/components";
 import { Busy, Button, Tabs } from "./m3.js";
@@ -77,23 +78,6 @@ const UPLOAD_STATE_LABEL = {
 /** 只有这几个状态还需要持续刷新。 */
 const ACTIVE_STATES = new Set(["queued", "waiting", "running", "paused"]);
 const ACTIVE_UPLOAD_STATES = new Set(["preparing", "uploading"]);
-
-async function api(path, init) {
-  const response = await hana.api.fetch(path, init);
-  let body = null;
-  try {
-    body = await response.json();
-  } catch {
-    body = null;
-  }
-  if (!response.ok) {
-    const message = body?.error?.message ?? "请求失败（" + response.status + "）";
-    const error = new Error(message);
-    error.code = body?.error?.code ?? "HTTP_" + response.status;
-    throw error;
-  }
-  return body;
-}
 
 /**
  * 分片可视化。
@@ -497,9 +481,9 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
   const load = React.useCallback(async () => {
     try {
       const [next, uploadPage] = await Promise.all([
-        api("downloads"),
+        bodyApi("downloads"),
         // 传群的任务读 App 自己的表；它读不到不该把下载一并砸了。
-        api("group/uploads").catch(() => null),
+        bodyApi("group/uploads").catch(() => null),
       ]);
       setData(next);
       if (uploadPage) setUploads(Array.isArray(uploadPage.items) ? uploadPage.items : []);
@@ -528,19 +512,34 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
   /** 下载/发群的事件都在这里叫醒：从别的视图发起任务也能立刻看到。 */
   React.useEffect(() => {
     const offs = [];
+    let cancelled = false;
     for (const type of [
       "oh-releases:download",
       "oh-releases:download-progress",
       "oh-releases:group-upload",
     ]) {
-      try {
-        offs.push(hana.appEvents.on(type, wake));
-        eventsLiveRef.current = true;
-      } catch {
-        // 通道不可用：靠下面的轮询。
-      }
+      // 长连优先，连不上再退回壳的同源广播。
+      const live = onEvent(type, wake);
+      offs.push(live.off);
+      live.ready.then((ok) => {
+        if (cancelled) {
+          live.off();
+          return;
+        }
+        if (ok) {
+          eventsLiveRef.current = true;
+          return;
+        }
+        try {
+          offs.push(hana.appEvents.on(type, wake));
+          eventsLiveRef.current = true;
+        } catch {
+          // 通道不可用：靠下面的轮询。
+        }
+      });
     }
     return () => {
+      cancelled = true;
       for (const off of offs) {
         try {
           off();

@@ -133,6 +133,7 @@ const BROWSER_GLOBALS = new Set([
   "setTimeout", "clearTimeout", "setInterval", "clearInterval",
   "requestAnimationFrame", "cancelAnimationFrame", "queueMicrotask",
   "structuredClone", "getComputedStyle", "alert", "confirm", "prompt",
+  "EventSource", "WebSocket",
   "Math", "JSON", "Date", "Number", "String", "Boolean", "Object", "Array",
   "Error", "TypeError", "RangeError", "SyntaxError", "Promise", "Map", "Set",
   "WeakMap", "WeakSet", "Symbol", "RegExp", "Intl", "Proxy", "Reflect",

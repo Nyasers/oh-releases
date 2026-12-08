@@ -19,6 +19,7 @@ import "./downloads.css";
 import "./releases.css";
 import "./material.css";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
+import { api, bodyApi, onEvent, postJson } from "./bridge.js";
 import { SettingsPanel } from "./settings-panel.js";
 import { TasksPanel } from "./downloads-panel.js";
 
@@ -119,34 +120,6 @@ function groupAssets(assets) {
  */
 
 // ---------------------------------------------------------------- 网络
-
-async function api(path, init) {
-  const response = await hana.api.fetch(path, init);
-  let body = null;
-  try {
-    body = await response.json();
-  } catch {
-    body = null;
-  }
-  if (!response.ok) {
-    const code = body?.error?.code ?? "HTTP_" + response.status;
-    const message = body?.error?.message ?? "请求失败（" + response.status + "）";
-    const error = new Error(message);
-    error.code = code;
-    error.status = response.status;
-    error.field = body?.error?.field ?? null;
-    throw error;
-  }
-  return body;
-}
-
-function postJson(path, payload) {
-  return api(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload ?? {}),
-  });
-}
 
 // ---------------------------------------------------------------- 小工具
 
@@ -1230,7 +1203,7 @@ function ReleasesCard() {
     );
     if (!busy) return undefined;
     const timer = setInterval(() => {
-      api("group/uploads?tag=" + encodeURIComponent(currentTag))
+      bodyApi("group/uploads?tag=" + encodeURIComponent(currentTag))
         .then((payload) => applyUploadRows(currentTag, payload?.items))
         .catch(() => {
           // 拉不到就先不更新：下一拍再试，不把状态判死。
@@ -1268,7 +1241,7 @@ function ReleasesCard() {
     setNotice(null);
     try {
       await postJson("group/upload", { tag: currentTag });
-      const rows = await api("group/uploads?tag=" + encodeURIComponent(currentTag));
+      const rows = await bodyApi("group/uploads?tag=" + encodeURIComponent(currentTag));
       applyUploadRows(currentTag, rows?.items);
       setNotice("已重新把这一版排上传，进度会自己更新。");
     } catch (err) {
@@ -1344,13 +1317,27 @@ function ReleasesCard() {
 
   React.useEffect(() => {
     const offs = [];
+    let cancelled = false;
     const subscribe = (type, handler) => {
-      try {
-        offs.push(hana.appEvents.on(type, handler));
-        eventsLiveRef.current = true;
-      } catch {
-        // 事件通道不可用：靠下面的兵底轮询。
-      }
+      // 长连优先：身体一写这里就到。连不上再退回壳的同源广播。
+      const live = onEvent(type, handler);
+      offs.push(live.off);
+      live.ready.then((ok) => {
+        if (cancelled) {
+          live.off();
+          return;
+        }
+        if (ok) {
+          eventsLiveRef.current = true;
+          return;
+        }
+        try {
+          offs.push(hana.appEvents.on(type, handler));
+          eventsLiveRef.current = true;
+        } catch {
+          // 两条都不通：靠下面的兵底轮询。
+        }
+      });
     };
 
     subscribe("oh-releases:backfill", () => {
@@ -1376,6 +1363,7 @@ function ReleasesCard() {
     });
 
     return () => {
+      cancelled = true;
       for (const off of offs) {
         try {
           off();

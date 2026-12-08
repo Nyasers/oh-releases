@@ -9,6 +9,7 @@ import {
   SettingsStack,
 } from "@hana/app-sdk/components";
 import { Busy, Button, Select, Switch, Tabs, TextInput } from "./m3.js";
+import { api } from "./bridge.js";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
 
 /**
@@ -21,28 +22,6 @@ import { assetGroupOf, stripVersion } from "./asset-display.js";
  */
 
 const h = React.createElement;
-
-// ---------------------------------------------------------------- 网络
-
-async function api(path, init) {
-  const response = await hana.api.fetch(path, init);
-  let body = null;
-  try {
-    body = await response.json();
-  } catch {
-    body = null;
-  }
-  if (!response.ok) {
-    const code = body?.error?.code ?? "HTTP_" + response.status;
-    const message = body?.error?.message ?? "请求失败（" + response.status + "）";
-    const error = new Error(message);
-    error.code = code;
-    error.status = response.status;
-    error.field = body?.error?.field ?? null;
-    throw error;
-  }
-  return body;
-}
 
 function putSettings(payload) {
   return api("settings", {

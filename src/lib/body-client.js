@@ -306,4 +306,10 @@ export function bodyKnown() {
   return Boolean(current);
 }
 
+/** 当前身体的身份：页面直连 `_runtime` 挂载要用它的 runtimeId。 */
+export async function bodyIdentity(sdk, dataDir) {
+  const { runtimeId, port } = await ensureBody(sdk, dataDir);
+  return { runtimeId, port };
+}
+
 export { existsSync as stateFileExists };

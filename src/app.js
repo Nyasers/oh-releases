@@ -26,7 +26,7 @@
  * 调用，页面拿不到「哪个字段不对」这种信息。这里统一回 { ok:false, error:{...} }。
  */
 import { defineApp } from "@hana/app-sdk/server";
-import { bodyCall } from "./lib/body-client.js";
+import { bodyCall, bodyIdentity } from "./lib/body-client.js";
 import { refreshActivity } from "./lib/chrome.js";
 import { resolveEndpoint } from "./lib/host-endpoint.js";
 import {
@@ -407,11 +407,24 @@ export default defineApp(async (sdk) => {
       }),
     );
 
+    /**
+     * 页面问一次当前身体的 runtimeId。
+     *
+     * 拿到它之后，页面就直接打宿主的 `_runtime` 挂载，不再经这里中转数据。
+     * 身体重起会换 id，页面那边打不通时会重新问。
+     */
+    app.get(
+      "/runtime",
+      route(async (c) => {
+        const identity = await bodyIdentity(sdk, dataDir);
+        return c.json({ ok: true, runtimeId: identity.runtimeId, port: identity.port });
+      }),
+    );
+
     app.get(
       "/state",
       route(async (c) => {
-        const out = await callBody("/state");
-        return c.json({
+        const out = await callBody("/state");        return c.json({
           ...(out.payload ?? {}),
           schedule: await scheduleSnapshot(sdk),
           scheduling: await schedulingHealth(sdk, {

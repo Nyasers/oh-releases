@@ -86,6 +86,38 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   const route = url.pathname.replace(/\/+$/, "") || "/";
   const method = String(req.method ?? "GET").toUpperCase();
+
+  // 事件长连：页面直连这里，不再经壳轮询。页面刷新、身体重起都会重连一次。
+  if (method === "GET" && route === "/events/stream") {
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-store",
+      connection: "keep-alive",
+    });
+    res.write(": connected\n\n");
+    const off = body.subscribeEvents((type, payload) => {
+      try {
+        res.write("data: " + JSON.stringify({ type, payload }) + "\n\n");
+      } catch {
+        // 写失败说明客户端已经走了，close 会收尾。
+      }
+    });
+    const beat = setInterval(() => {
+      try {
+        res.write(": ping\n\n");
+      } catch {
+        // 同上。
+      }
+    }, 15000);
+    if (typeof beat.unref === "function") beat.unref();
+    // 听 res 而不是 req：GET 的请求体在请求头读完时就结束了，req 上的 close 会立刻触发。
+    res.on("close", () => {
+      clearInterval(beat);
+      off();
+    });
+    return;
+  }
+
   const payload = method === "POST" || method === "PUT" || method === "PATCH" ? await readJson(req) : null;
   try {
     const out = await body.dispatch({ method, path: route, query: url.searchParams, body: payload });
