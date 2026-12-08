@@ -496,9 +496,9 @@ async function main() {
       JSON.stringify(nested[0]?.data?.preview),
     );
     check(
-      "文件列表预览是文件名与大小",
+      "文件列表预览是短名与大小",
       JSON.stringify(nested[1]?.data?.preview ?? null) ===
-        JSON.stringify(["HanaAgent-Setup-1.2.3.exe (598.0 MB)", "HanaAgent-1.2.3-macOS-arm64.zip (537.0 MB)"]),
+        JSON.stringify(["HanaAgent-Setup-1.2.3.exe (598.0 MB)", "macOS-arm64.zip (537.0 MB)"]),
       JSON.stringify(nested[1]?.data?.preview),
     );
 
@@ -533,10 +533,11 @@ async function main() {
       JSON.stringify([firstFileCard.title, firstFileCard.preview]),
     );
     check(
-      "文件小卡里一对 file 与 sha256",
-      (firstFileCard.messages ?? []).length === 2 &&
-        firstFileCard.messages[0]?.segments?.[0]?.type === "file" &&
-        String(firstFileCard.messages[1]?.segments?.[0]?.data?.text ?? "").startsWith("sha256 "),
+      "文件小卡里三条：文件名、hash、文件卡",
+      (firstFileCard.messages ?? []).length === 3 &&
+        firstFileCard.messages[0]?.segments?.[0]?.data?.text === "HanaAgent-Setup-1.2.3.exe" &&
+        String(firstFileCard.messages[1]?.segments?.[0]?.data?.text ?? "").startsWith("sha256 ") &&
+        firstFileCard.messages[2]?.segments?.[0]?.type === "file",
       JSON.stringify((firstFileCard.messages ?? []).map((msg) => msg.segments?.[0]?.type)),
     );
     check(

@@ -244,10 +244,18 @@ function shortNameOf(name, version) {
   return rest.length >= 4 && !rest.startsWith(".") ? rest : full;
 }
 
-/** 一份文件 → 一张小卡：卡面标题是短名，预览三行是完整名、hash 与大小。 */
+/**
+ * 一份文件 → 一张小卡：卡面标题是短名，预览三行是完整名、hash 与大小。
+ *
+ * 点开里面固定三条：文件名、hash、文件卡。文件卡放最后，前面两行先把“这是哪一份、
+ * 对不对”交代完。
+ */
 function fileCardNode(file, { name, uin, at, version }) {
   const size = formatBytes(file.size);
-  const messages = [];
+  const messages = [cardMessage([{ type: "text", data: { text: file.name } }], { name, uin, at })];
+  if (typeof file.sha256 === "string" && file.sha256) {
+    messages.push(cardMessage([{ type: "text", data: { text: "sha256 " + file.sha256 } }], { name, uin, at }));
+  }
   if (file.file_id && file.md5) {
     messages.push(
       cardMessage(
@@ -259,9 +267,6 @@ function fileCardNode(file, { name, uin, at, version }) {
     const lines = ["已传到群文件"];
     if (size) lines.push(size);
     messages.push(cardMessage([{ type: "text", data: { text: lines.join("\n") } }], { name, uin, at }));
-  }
-  if (typeof file.sha256 === "string" && file.sha256) {
-    messages.push(cardMessage([{ type: "text", data: { text: "sha256 " + file.sha256 } }], { name, uin, at }));
   }
   return cardNode({
     messages,
@@ -328,11 +333,12 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin, summ
           type: "forward",
           data: {
             messages: toMilkyMessages(cards),
-            // 与之前那张文件卡正面一致：一行一个文件名，后面跟大小。
+            // 预览与里面那张小卡的标题保持一致，后面跟大小：短名才放得下一行。
             title: "文件列表",
             preview: uploaded.slice(0, 4).map((file) => {
               const size = formatBytes(file.size);
-              return size ? file.name + " (" + size + ")" : file.name;
+              const short = shortNameOf(file.name, version);
+              return size ? short + " (" + size + ")" : short;
             }),
           },
         },
