@@ -326,12 +326,10 @@ function allTextsOf(call) {
   return out;
 }
 
-/** 摘要卡：带「完整更新日志」链接、且没有任何嵌套的那张。 */
+/** 摘要卡：带嵌套、但嵌套里没有任何文件的那张。 */
 function summaryCardOf(sdk) {
   return (
-    forwardsOf(sdk).find(
-      (call) => textsOf(call).some((text) => text.includes("完整更新日志：")) && nestedForwardsOf(call).length === 0,
-    ) ?? null
+    forwardsOf(sdk).find((call) => nestedForwardsOf(call).length > 0 && fileSegmentsOf(call).length === 0) ?? null
   );
 }
 
@@ -413,11 +411,11 @@ async function main() {
     check("摘要卡写条数", JSON.stringify(preview.preview) === JSON.stringify(["共 3 项更新"]), JSON.stringify(preview.preview));
     check(
       "汇总卡正面写条数与文件数",
-      JSON.stringify(filesPreview.preview) === JSON.stringify(["共 3 项更新", "上传了 2 个文件"]),
+      JSON.stringify(filesPreview.preview) === JSON.stringify(["共 3 项更新", "已上传 2 个文件"]),
       JSON.stringify(filesPreview.preview),
     );
     const nodes = forward?.params?.message?.[0]?.data?.messages ?? [];
-    const texts = nodes.map((node) => node.segments[0].data.text);
+    const texts = textsOf(forward);
     check("节点作者是机器人自己", nodes.every((node) => node.user_id === 1161722058), JSON.stringify(nodes.map((n) => n.user_id)));
     check(
       "每个节点的名字都是昵称，不用 name 字段做表述",
@@ -430,11 +428,23 @@ async function main() {
     check("没有分节标题条", !texts.some((text) => /^【(新功能|修复|改进|迁移)/.test(text)), JSON.stringify(texts));
 
     check("开头是这一版的摘要", texts[0] === "修了三处崩溃，换了新图标。", JSON.stringify(texts[0]));
-    check("一条变更一个节点", texts[1] === "[新功能] 草稿保留\n草稿附件跨重启保留。", JSON.stringify(texts[1]));
+    check("摘要卡顶层三条节点", nodes.length === 3, JSON.stringify(nodes.length));
+    const summaryNested = nestedForwardsOf(forward);
+    check(
+      "摘要卡第二条收变更",
+      summaryNested.length === 1 && summaryNested[0]?.data?.title === "变更详情",
+      JSON.stringify(summaryNested.map((seg) => seg.data.title)),
+    );
+    const summaryChangeCards = summaryNested[0]?.data?.messages ?? [];
+    check("一条变更一张小卡", summaryChangeCards.length === 3, JSON.stringify(summaryChangeCards.length));
+    check(
+      "顺序跟 digest 来",
+      JSON.stringify(summaryChangeCards.map((card) => card.segments?.[0]?.data?.title)) ===
+        JSON.stringify(["草稿保留", "图片标注", "三处崩溃"]),
+      JSON.stringify(summaryChangeCards.map((card) => card.segments?.[0]?.data?.title)),
+    );
     check("不带补充说明", !texts.some((text) => text.includes("只有图片的草稿也能恢复")), JSON.stringify(texts));
     check("不标重要", !texts.some((text) => text.includes("[重要]")), JSON.stringify(texts));
-    check("第二条接着来", texts[2] === "[新功能] 图片标注\n发送前可以标注图片。", JSON.stringify(texts[2]));
-    check("顺序照 digest 来", texts[3] === "[修复] 三处崩溃\n修了三处崩溃。", JSON.stringify(texts[3]));
 
     const filesTexts = textsOf(filesCard);
     const fileSegments = fileSegmentsOf(filesCard);
@@ -459,7 +469,7 @@ async function main() {
     check("没传的 latest.yml 不出现", !texts.some((text) => text.includes("latest.yml")), JSON.stringify(texts));
     check(
       "摘要卡最后是链接",
-      texts[texts.length - 1] === "完整更新日志：\nhttps://github.com/liliMozi/openhanako/releases/tag/v1.2.3",
+      texts[texts.length - 1] === "https://github.com/liliMozi/openhanako/releases/tag/v1.2.3",
       JSON.stringify(texts.slice(-2)),
     );
 
@@ -497,7 +507,7 @@ async function main() {
     const firstCard = changeCards[0]?.segments?.[0]?.data ?? {};
     check(
       "小卡卡面是标题与标签",
-      firstCard.title === "草稿保留" && JSON.stringify(firstCard.preview) === JSON.stringify(["新功能", "重要"]),
+      firstCard.title === "草稿保留" && JSON.stringify(firstCard.preview) === JSON.stringify(["新功能 (重要)"]),
       JSON.stringify([firstCard.title, firstCard.preview]),
     );
     check(
@@ -794,7 +804,7 @@ async function main() {
     check(
       "汇总卡正面与摘要卡对齐，末尾加一行文件数",
       JSON.stringify(filesPreview.preview) ===
-        JSON.stringify(["自 v1.2.2 起 3 项更新", "更新于 2026-11-07 16:44", "发布于 2026-11-07 17:15", "上传了 1 个文件"]),
+        JSON.stringify(["自 v1.2.2 起 3 项更新", "更新于 2026-11-07 16:44", "发布于 2026-11-07 17:15", "已上传 1 个文件"]),
       JSON.stringify(filesPreview.preview),
     );
     check("底部不再自己写", preview.summary === undefined, String(preview.summary));
@@ -1078,7 +1088,7 @@ async function main() {
     const preview = filesCardOf(sdk)?.params?.message?.[0]?.data ?? {};
     check(
       "单个文件也只写数量",
-      JSON.stringify(preview.preview) === JSON.stringify(["上传了 1 个文件"]),
+      JSON.stringify(preview.preview) === JSON.stringify(["已上传 1 个文件"]),
       JSON.stringify(preview.preview),
     );
     check("底部不再自己写", preview.summary === undefined, String(preview.summary));
@@ -1119,7 +1129,7 @@ async function main() {
     const cardPayload = changeCard?.segments?.[0]?.data ?? {};
     check(
       "变更小卡卡面带重要",
-      JSON.stringify(cardPayload.preview) === JSON.stringify(["修复", "重要"]),
+      JSON.stringify(cardPayload.preview) === JSON.stringify(["修复 (重要)"]),
       JSON.stringify(cardPayload.preview),
     );
     check(

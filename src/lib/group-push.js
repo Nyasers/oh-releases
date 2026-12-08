@@ -119,24 +119,15 @@ function unixSeconds(iso) {
 }
 
 /**
- * 把一个版本摊成合并转发的节点，也就是卡片页的纯文字版。
+ * 一张卡的正文：摘要、变更详情、链接。
  *
- * 一条变更一个节点，就是卡片页的纯文字版：
- *   1. 每条变更：`[新功能] 标题` 一行，下面跟它的一句概括
- *   2. Release 链接：这一版在 GitHub 上的页面
- *   3. 最后是 Assets：**实际上传成功的那几份**，按 SHA256SUMS.txt 的格式逐条列出
+ * 摘要卡与汇总卡共用这套：第一条把这场更新讲清楚，第二条收着全部变更，
+ * 最后一条是 Release 页面。汇总卡在前三条后面再加一条文件列表。
  *
- * 概括只取一条，不再拼补充说明：合并转发卡的节点在手机上一屏只放得下两三行，
- * 细节留给 Release 页面。
+ * 作者就是机器人自己：每个节点的 name 都写它的昵称。版本号由卡片标题带着，
+ * 发布时间由卡片顶部带着，正文里不重复。
  *
- * 顺序照 digest 给的原样，不按类型重排——卡片页就是这个顺序。
- *
- * 作者就是机器人自己：每个节点的 name 都写它的昵称，不拿这个字段做表述。手机端会拿
- * uin 去解析真实昵称，桌面端读 name——两边显示的本来就是同一个名字。版本号由卡片标题
- * 带着，发布时间由卡片顶部带着，正文里两样都不重复。
- *
- * 每个节点的时间都写成这一版的发布时间，而不是转发的发送时间：这张卡讲的是那一版
- * 什么时候发的，不是我们什么时候补发的。
+ * 每个节点的时间都写成这一版的发布时间，而不是转发的发送时间。
  */
 export function buildSummaryNodes({
   tag,
@@ -146,41 +137,26 @@ export function buildSummaryNodes({
   items,
   senderName,
   senderUin,
+  news,
 }) {
   const uin = Number(senderUin) || 0;
-  const label = version ? version : tag;
   const name = String(senderName ?? "HanaAgent").slice(0, 40);
-  const list = Array.isArray(items) ? items : [];
   const nodes = [];
   // 节点的发送时间统一用这一版的发布时间。缺时间就不填，协议端会用自己的当前时间。
   const stamp = unixSeconds(publishedAt);
   const at = stamp ? { time: stamp } : {};
-  const push = (text) => {
-    const line = String(text ?? "").trim();
-    if (line) nodes.push({ name, uin, ...at, text: clampText(line, NODE_TEXT_MAX) });
-  };
 
-  // ---- 开头先讲一句这版干了什么
-  // 卡片顶部已经显示这一版的时间，正文里不再重复。
+  // ---- 第一条：这版干了什么
   const brief = pickZh(summary);
-  if (brief) push(brief);
+  if (brief) nodes.push({ name, uin, ...at, text: clampText(brief, NODE_TEXT_MAX) });
 
-  // ---- 一条变更一个节点：类型标签 + 条目标题，下面跟它的一句概括
-  // 顺序照 digest 里给的来，不按类型重排——卡片页就是那个顺序。
-  for (const item of list) {
-    if (!item) continue;
-    const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
-    const title = pickZh(item.title);
-    const lines = ["[" + kindLabel + "]" + (title ? " " + title : "")];
-    const itemBrief = pickZh(item.summary);
-    if (itemBrief) lines.push(clampText(itemBrief, ITEM_BRIEF_MAX));
-    push(lines.join("\n"));
-  }
+  // ---- 第二条：变更整组收一层
+  const list = (Array.isArray(items) ? items : []).filter(Boolean);
+  if (list.length) nodes.push(changeClusterNode(list, { name, uin, at, news }));
 
-  // ---- 收尾：这一版在 GitHub 上的页面。裸链接在 QQ 里会自动变成可点的蓝色链接，
-  // 跟在明细后面，让人读完条表就知道点哪儿看全部细节。
-  const tagText = typeof tag === "string" ? tag.trim() : "";
-  if (tagText) push("完整更新日志：\n" + releaseUrl(tagText));
+  // ---- 第三条：这一版在 GitHub 上的页面
+  const link = linkNode(tag, { name, uin, at });
+  if (link) nodes.push(link);
 
   return nodes;
 }
@@ -202,20 +178,54 @@ function cardNode({ messages, title, preview, summary, name, uin, at }) {
 /**
  * 一条变更 → 一张小卡。
  *
- * 卡面是标题与两枚标签（类型、两端的重要性），展开后才是标题与描述。标签只标两端：
- * 大部分变更都是中间档，逐条挂一个没用的徽标只是噪声。
+ * 卡面是标题与一行类型标签（重要的跟在后面写成“新功能 (重要)”），展开后才是标题与描述。
+ * 只在两端标出来：大部分变更都是中间档，逐条挂一个没用的徽标只是噪声。
  */
 function changeCardNode(item, { name, uin, at }) {
   const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
   const title = pickZh(item.title) || kindLabel;
   const brief = clampText(pickZh(item.summary), ITEM_DETAIL_MAX);
   const importance = typeof item.importance === "string" ? item.importance : "";
-  const preview = [kindLabel];
-  if (importance === "high") preview.push("重要");
-  else if (importance === "low") preview.push("次要");
+  // 只在两端标出来：绝大多数变更都是中间档，逐条挂个徽标只是噪声。
+  const tag = importance === "high" ? kindLabel + " (重要)" : importance === "low" ? kindLabel + " (次要)" : kindLabel;
+  const preview = [tag];
   const messages = [cardMessage([{ type: "text", data: { text: title } }], { name, uin, at })];
   if (brief) messages.push(cardMessage([{ type: "text", data: { text: brief } }], { name, uin, at }));
   return cardNode({ messages, title, preview, name, uin, at });
+}
+
+/** 变更整组收一层：总卡标题固定，预览与摘要卡一致，里面一条一张小卡。 */
+function changeClusterNode(items, { name, uin, at, news }) {
+  const cards = items.map((item) => changeCardNode(item, { name, uin, at }));
+  const flat = items.map((item) => {
+    const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
+    const title = pickZh(item.title);
+    const desc = pickZh(item.summary);
+    return ["[" + kindLabel + "]" + (title ? " " + title : ""), desc].filter(Boolean).join("\n");
+  });
+  return {
+    name,
+    uin,
+    ...at,
+    text: clampText(changeListText(flat), NODE_TEXT_MAX),
+    segments: [
+      {
+        type: "forward",
+        data: {
+          messages: toMilkyMessages(cards),
+          title: "变更详情",
+          preview: (Array.isArray(news) ? news : []).slice(0, 4),
+        },
+      },
+    ],
+  };
+}
+
+/** 这一版在 GitHub 上的页面：裸链接，QQ 里会变成可点的蓝色链接。 */
+function linkNode(tag, { name, uin, at }) {
+  const tagText = typeof tag === "string" ? tag.trim() : "";
+  if (!tagText) return null;
+  return { name, uin, ...at, text: clampText(releaseUrl(tagText), NODE_TEXT_MAX) };
 }
 
 /** 一份文件 → 一张小卡：卡面是文件名与大小，展开是文件段与 sha256。 */
@@ -273,32 +283,7 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin, summ
 
   // ---- 第二条：变更整组一层，每条一张小卡
   const items2 = (Array.isArray(items) ? items : []).filter(Boolean);
-  if (items2.length) {
-    const cards = items2.map((item) => changeCardNode(item, { name, uin, at }));
-    const flat = items2.map((item) => {
-      const kindLabel = KIND_LABEL[item.kind] ?? item.kind ?? "变更";
-      const title = pickZh(item.title);
-      const desc = pickZh(item.summary);
-      return ["[" + kindLabel + "]" + (title ? " " + title : ""), desc].filter(Boolean).join("\n");
-    });
-    nodes.push({
-      name,
-      uin,
-      ...at,
-      text: clampText(changeListText(flat), NODE_TEXT_MAX),
-      segments: [
-        {
-          type: "forward",
-          data: {
-            messages: toMilkyMessages(cards),
-            // 总卡标题固定；预览与摘要卡写同一组，因为外壳被转发时会重置，得靠内层自己讲清楚。
-            title: "变更详情",
-            preview: (Array.isArray(news) ? news : []).slice(0, 4),
-          },
-        },
-      ],
-    });
-  }
+  if (items2.length) nodes.push(changeClusterNode(items2, { name, uin, at, news }));
 
   // ---- 第三条：文件整组一层，每份一对 file 与 sha256
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
@@ -332,10 +317,9 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin, summ
     });
   }
 
-  // ---- 第四条：这一版在 GitHub 上的页面。裸链接在 QQ 里会自动变成可点的蓝色链接，
-  // 放在最后，读完条表就知道点哪儿看全部细节。
-  const tagText = typeof tag === "string" ? tag.trim() : "";
-  if (tagText) nodes.push({ name, uin, ...at, text: clampText(releaseUrl(tagText), NODE_TEXT_MAX) });
+  // ---- 第四条：这一版在 GitHub 上的页面
+  const link = linkNode(tag, { name, uin, at });
+  if (link) nodes.push(link);
 
   return nodes;
 }
@@ -893,6 +877,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       items: ctx.items,
       senderName: who.nickname,
       senderUin: who.uin,
+      news: ctx.news,
     });
   }
 
@@ -998,7 +983,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     // 汇总卡正面：摘要那三行原样，第四行写这次传上去了几个文件。
     const preview = {
       source: "HanaAgent " + label,
-      news: [...info.news, "上传了 " + uploaded.length + " 个文件"].slice(0, 4),
+      news: [...info.news, "已上传 " + uploaded.length + " 个文件"].slice(0, 4),
     };
 
     if (self.uin > 0) {
