@@ -1876,9 +1876,14 @@ export function createBody({ dataDir, downloads, milky }) {
     /** 发群记录。按 tag 过滤，不带 tag 就给最近这些。 */
     async "GET /group/uploads"({ query }) {
       const tag = String(query.get("tag") ?? "").trim();
+      const pendingOnly = String(query.get("pending") ?? "") === "1";
       sweepStaleUploads(store);
-      const items = tag ? store.listGroupUploadsForTag(tag) : store.listGroupUploads(50);
-      return { status: 200, payload: { ok: true, tag: tag || null, items } };
+      const items = tag
+        ? store.listGroupUploadsForTag(tag)
+        : pendingOnly
+          ? store.listPendingGroupUploads(50)
+          : store.listGroupUploads(50);
+      return { status: 200, payload: { ok: true, tag: tag || null, pending: pendingOnly, items } };
     },
   };
 

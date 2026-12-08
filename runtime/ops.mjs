@@ -36,7 +36,7 @@ export const OPS = {
 
   "group.info": { method: "GET", path: "/group", query: ["group", "refresh"] },
   "group.upload": { method: "POST", path: "/group/upload" },
-  "group.uploads": { method: "GET", path: "/group/uploads", query: ["tag"] },
+  "group.uploads": { method: "GET", path: "/group/uploads", query: ["tag", "pending"] },
 };
 
 /**

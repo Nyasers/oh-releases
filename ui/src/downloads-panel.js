@@ -483,7 +483,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
       const [next, uploadPage] = await Promise.all([
         call("downloads.list"),
         // 传群的任务读 App 自己的表；它读不到不该把下载一并砸了。
-        call("group.uploads").catch(() => null),
+        call("group.uploads", { pending: 1 }).catch(() => null),
       ]);
       setData(next);
       if (uploadPage) setUploads(Array.isArray(uploadPage.items) ? uploadPage.items : []);
@@ -503,11 +503,13 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
   /** 事件叫醒的重拉：下载进度一秒能来好几帧，这里压到 600 毫秒一次。 */
   const lastWakeRef = React.useRef(0);
   const wake = React.useCallback(() => {
+    // 任务页没打开就不拉：事件照旧收着，但页面看不到，没必要每次都去查一遍。
+    if (!active) return;
     const now = Date.now();
     if (now - lastWakeRef.current < 600) return;
     lastWakeRef.current = now;
     void load();
-  }, [load]);
+  }, [active, load]);
 
   /** 下载/发群的事件都在这里叫醒：从别的视图发起任务也能立刻看到。 */
   React.useEffect(() => {
@@ -550,9 +552,10 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     };
   }, [wake]);
 
+  // 挂载与切回任务页时各拉一次；非活动期间不拉（事件也只在活动时叫醒）。
   React.useEffect(() => {
-    load();
-  }, [load]);
+    if (active) void load();
+  }, [active, load]);
 
   // 顶栏「刷新」按当前视图生效：任务页挂在这里时，nonce 一变就重拉一次。
   const refreshMark = React.useRef(refreshNonce);

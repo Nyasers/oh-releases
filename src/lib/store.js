@@ -274,6 +274,9 @@ export function openStore(dataDir) {
     getGroupUpload: db.prepare("SELECT * FROM group_uploads WHERE tag = ? AND name = ?"),
     listGroupUploadsForTag: db.prepare("SELECT * FROM group_uploads WHERE tag = ? ORDER BY name"),
     listGroupUploads: db.prepare("SELECT * FROM group_uploads ORDER BY updated_at DESC LIMIT ?"),
+    listPendingGroupUploads: db.prepare(
+      "SELECT * FROM group_uploads WHERE state <> 'done' ORDER BY updated_at DESC LIMIT ?",
+    ),
 
     appendEvent: db.prepare("INSERT INTO events (type, payload, at) VALUES (?, ?, ?)"),
     listEvents: db.prepare("SELECT seq, type, payload, at FROM events ORDER BY seq LIMIT ?"),
@@ -592,6 +595,12 @@ export function openStore(dataDir) {
     listGroupUploads(limit = 50) {
       const safe = Math.max(1, Math.floor(Number(limit) || 50));
       return stmt.listGroupUploads.all(safe).map(mapGroupUpload);
+    },
+
+    /** 只看没传完的：任务页要的是「还挂着哪些」，不是全部历史。 */
+    listPendingGroupUploads(limit = 50) {
+      const safe = Math.max(1, Math.floor(Number(limit) || 50));
+      return stmt.listPendingGroupUploads.all(safe).map(mapGroupUpload);
     },
 
     /**
