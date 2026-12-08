@@ -70,9 +70,53 @@ export function api(path, init) {
   return request(path, init, { direct: false });
 }
 
-/** 直连身体：高频只读数据，不经过壳。 */
-export function bodyApi(path, init) {
+/** 直连身体：高频只读数据，不经过壳。连接在时走同一条长连，不在时退回 HTTP。 */
+export async function bodyApi(path, init) {
+  if (await connect()) {
+    try {
+      return await overStream(path, init);
+    } catch (error) {
+      // 业务错误直接抛；只有传输层面的失败才值得换条路重试。
+      if (error?.status) throw error;
+    }
+  }
   return request(path, init, { direct: true });
+}
+
+/** 在同一条长连上发一次请求，按 id 等回包。 */
+function overStream(path, init) {
+  const socket = source;
+  if (!socket || socket.readyState !== 1) return Promise.reject(new Error("连接未就绪"));
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("请求超时"));
+    }, 30000);
+    pending.set(id, { resolve, reject, timer });
+    let body = null;
+    if (typeof init?.body === "string") {
+      try {
+        body = JSON.parse(init.body);
+      } catch {
+        body = null;
+      }
+    }
+    try {
+      socket.send(
+        JSON.stringify({
+          id,
+          method: String(init?.method ?? "GET").toUpperCase(),
+          path,
+          body,
+        }),
+      );
+    } catch (error) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(error);
+    }
+  });
 }
 
 export function postJson(path, payload) {
@@ -97,17 +141,36 @@ export async function bodyStreamUrl(path) {
 /* ——— 事件长连 ——— */
 
 const listeners = new Map();
+const pending = new Map();
+let seq = 0;
 let source = null;
 let connecting = null;
 let retryTimer = null;
 
-function dispatch(message) {
-  let data = null;
-  try {
-    data = JSON.parse(message.data);
-  } catch {
+/** 同一个连接上两种消息：带 id 的是请求回包，其余是推送。 */
+function handleMessage(data) {
+  if (data && data.id !== undefined && data.id !== null) {
+    const entry = pending.get(data.id);
+    if (!entry) return;
+    pending.delete(data.id);
+    clearTimeout(entry.timer);
+    const status = Number(data.status) || 0;
+    const payload = data.payload ?? null;
+    if (status >= 400 || payload?.ok === false) {
+      const error = new Error(payload?.error?.message ?? "请求失败（" + status + "）");
+      error.code = payload?.error?.code ?? "HTTP_" + status;
+      error.status = status;
+      error.field = payload?.error?.field ?? null;
+      entry.reject(error);
+      return;
+    }
+    entry.resolve(payload);
     return;
   }
+  dispatch(data);
+}
+
+function dispatch(data) {
   const type = String(data?.type ?? "");
   const set = listeners.get(type);
   if (!set) return;
@@ -134,39 +197,53 @@ async function connect() {
   const task = (async () => {
     const url = await bodyStreamUrl("events/stream");
     if (!url) return false;
-    const stream = new EventSource(url);
+    const socket = new WebSocket(url.replace(/^http/i, "ws"));
     const opened = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve(false), 5000);
-      stream.onopen = () => {
+      socket.onopen = () => {
         clearTimeout(timer);
         resolve(true);
       };
-      stream.onerror = () => {
+      socket.onerror = () => {
         clearTimeout(timer);
         resolve(false);
       };
     });
     if (!opened) {
       try {
-        stream.close();
+        socket.close();
       } catch {
         // 已经关了。
       }
       return false;
     }
-    stream.onmessage = dispatch;
-    stream.onerror = () => {
+    socket.onmessage = (event) => {
+      let data = null;
       try {
-        stream.close();
+        data = JSON.parse(event.data);
       } catch {
-        // 已经关了。
+        return;
       }
+      // 心跳帧不需要往下发。
+      if (data?.type === "ping" || data?.type === "pong") return;
+      handleMessage(data);
+    };
+    socket.onclose = () => {
       source = null;
+      // 断线时把等着回包的请求一并结束，免得页面一直转。
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("连接已断开"));
+      }
+      pending.clear();
       // 身体换了 runtimeId，或者断网了：下一次重问再连。
       forgetRuntime();
       reconnectLater();
     };
-    source = stream;
+    socket.onerror = () => {
+      // close 会跟着来，收尾放在那里做。
+    };
+    source = socket;
     return true;
   })();
   connecting = task;

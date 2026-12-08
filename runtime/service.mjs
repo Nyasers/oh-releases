@@ -82,6 +82,8 @@ const readJson = (req) =>
     req.on("error", () => resolve(null));
   });
 
+import { acceptWebSocket, isWebSocketUpgrade } from "./ws.mjs";
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   const route = url.pathname.replace(/\/+$/, "") || "/";
@@ -127,12 +129,85 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+/**
+ * 事件长连的 WebSocket 入口。
+ *
+ * 宿主把 `_runtime/<runtimeId>/*` 的升级请求透传到这里，所以页面能一条连接收全部
+ * 推送，不必再为每帧发一次 HTTP。上行先留着不用（阶段一只要下行）。
+ */
+server.on("upgrade", (req, socket, head) => {
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const route = url.pathname.replace(/\/+$/, "") || "/";
+  if (!isWebSocketUpgrade(req) || route !== "/events/stream") {
+    socket.destroy();
+    return;
+  }
+
+  let off = () => {};
+  let beat = null;
+  let client = null;
+
+  /**
+   * 上行：一条连接同时跑请求与推送。
+   *
+   * 页面发 `{id, method, path, body}`，这里转给 body.dispatch，再用同一个 id 把
+   * 结果发回去。页面不用再为每个动作发一次 HTTP。
+   */
+  const handleMessage = async (text) => {
+    let message = null;
+    try {
+      message = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const id = message?.id;
+    if (id === undefined || id === null) return;
+    const method = String(message.method ?? "GET").toUpperCase();
+    const parsed = new URL(String(message.path ?? "/"), "http://127.0.0.1");
+    let reply;
+    try {
+      const out = await body.dispatch({
+        method,
+        path: parsed.pathname.replace(/\/+$/, "") || "/",
+        query: parsed.searchParams,
+        body: message.body ?? null,
+      });
+      reply = { id, status: out?.status ?? 200, payload: out?.payload ?? null };
+    } catch (error) {
+      reply = {
+        id,
+        status: 500,
+        payload: { ok: false, error: { code: "STREAM_FAILED", message: String(error?.message ?? error) } },
+      };
+    }
+    client?.send(JSON.stringify(reply));
+  };
+
+  client = acceptWebSocket(req, socket, head, {
+    onText: (text) => {
+      void handleMessage(text);
+    },
+    onClose: () => {
+      if (beat) clearInterval(beat);
+      beat = null;
+      off();
+    },
+  });
+  if (!client) return;
+
+  off = body.subscribeEvents((type, payload) => {
+    client.send(JSON.stringify({ type, payload }));
+  });
+  // 心跳用 WS 的 ping 帧：中间有一层宿主代理，空闲连接被回收时能尽早发现。
+  beat = setInterval(() => client.ping(), 15000);
+  if (typeof beat.unref === "function") beat.unref();
+});
+
 server.listen(port, "127.0.0.1", () => {
   // 宿主在等这一行。格式不敏感，出现这个词就算就绪。
   process.stdout.write(readyMarker + " " + port + "\n");
   void body.boot();
 });
-
 // 进程收到终止信号时把它当正常收尾：已经写下的分片进度会留在控制文件里。
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
