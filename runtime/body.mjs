@@ -1392,6 +1392,22 @@ export function createBody({ dataDir, downloads, milky }) {
     });
   }
 
+  /**
+   * 连上时先给一份当前快照。
+   *
+   * 页面首屏要的就是这些：状态、第一页列表、下载任务、待传的群任务。推一次
+   * 比让页面连发四个请求实在；之后的变化由事件补，页面不再主动拉。
+   */
+  function snapshotPayload() {
+    const page = store.listVersions({ limit: 100, offset: 0 });
+    return {
+      state: stateSnapshot(),
+      releases: { items: page.items, total: page.total, limit: 100, offset: 0 },
+      downloads: downloadsSnapshot(downloads.status()),
+      uploads: store.listPendingGroupUploads(50),
+    };
+  }
+
   function stateSnapshot() {
     const settings = currentSettings();
     const lastCheckRaw = store.getState(STATE_LAST_CHECK_AT, null);
@@ -1988,6 +2004,8 @@ export function createBody({ dataDir, downloads, milky }) {
     boot,
     store,
     jobs,
+    /** 连接建立时推一份首屏快照。 */
+    snapshot: snapshotPayload,
     /** 页面直连事件长连时挂上来；返回退订。 */
     subscribeEvents(listener) {
       streamClients.add(listener);

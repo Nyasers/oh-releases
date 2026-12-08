@@ -226,6 +226,12 @@ server.on("upgrade", (req, socket, head) => {
   off = body.subscribeEvents((type, payload) => {
     client.send(JSON.stringify({ type, payload }));
   });
+  // 连上先给一份快照：页面首屏不必再发一串请求。
+  try {
+    client.send(JSON.stringify({ type: "snapshot", payload: body.snapshot() }));
+  } catch {
+    // 写失败就当对端已经走了，close 会收尾。
+  }
   // 心跳用 WS 的 ping 帧：中间有一层宿主代理，空闲连接被回收时能尽早发现。
   beat = setInterval(() => client.ping(), 15000);
   if (typeof beat.unref === "function") beat.unref();

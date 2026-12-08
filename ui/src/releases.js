@@ -731,19 +731,44 @@ function ReleasesCard() {
   const currentTag = currentItem?.tag ?? null;
   const currentDetail = currentTag ? details[currentTag] ?? null : null;
 
+  /** 状态与列表各一份在飞的请求：同一时刻重复调用就复用，不重发。 */
+  const stateInFlight = React.useRef(null);
+  const pageInFlight = React.useRef(null);
+
   const loadState = React.useCallback(async () => {
+    if (stateInFlight.current) return stateInFlight.current;
+    const task = call("state.get");
+    stateInFlight.current = task;
+    task.then(
+      (next) => {
+        stateInFlight.current = null;
+        setAppState(next);
+        if (next?.unread) setUnread(next.unread);
+      },
+      () => {
+        stateInFlight.current = null;
+      },
+    );
     try {
-      const next = await call("state.get");
-      setAppState(next);
-      if (next?.unread) setUnread(next.unread);
-      return next;
-    } catch (err) {
+      return await task;
+    } catch {
       return null;
     }
   }, []);
 
   const loadPage = React.useCallback(async () => {
-    return call("releases.list", { limit: FETCH_LIMIT, offset: 0 });
+    if (pageInFlight.current) return pageInFlight.current;
+    const task = call("releases.list", { limit: FETCH_LIMIT, offset: 0 });
+    pageInFlight.current = task;
+    task.then(
+      () => {
+        pageInFlight.current = null;
+      },
+      () => {
+        pageInFlight.current = null;
+      },
+    );
+    return task;
   }, []);
 
   /**
@@ -817,8 +842,38 @@ function ReleasesCard() {
     }
   }, [loadPage, loadDetail]);
 
+  /** 快照到了就不必再拉首屏；没到才回落到请求。 */
+  const snapshotRef = React.useRef(false);
+
   React.useEffect(() => {
-    boot();
+    const live = onEvent("snapshot", (payload) => {
+      if (!payload) return;
+      snapshotRef.current = true;
+      if (payload.state) {
+        setAppState(payload.state);
+        if (payload.state.unread) setUnread(payload.state.unread);
+        // 哨兵的基线：这份快照与库里的版本数已经对齐。
+        seenCountRef.current = Number.isFinite(Number(payload.state.counts?.versions))
+          ? Number(payload.state.counts.versions)
+          : null;
+      }
+      if (Array.isArray(payload.releases?.items)) {
+        setList({ items: payload.releases.items, total: payload.releases.total ?? 0, offset: 0 });
+        setIndex(0);
+      }
+      setStatus("ready");
+      const first = payload.releases?.items?.[0];
+      if (first?.tag) loadDetail(first.tag, false).catch((err) => setDetailError(err));
+    });
+    return () => live.off();
+  }, [loadDetail]);
+
+  React.useEffect(() => {
+    // 长连没给快照（还在连、或者已经断了）才自己请求一次。
+    const timer = setTimeout(() => {
+      if (!snapshotRef.current) boot();
+    }, 2500);
+    return () => clearTimeout(timer);
   }, [boot]);
 
   React.useEffect(() => {
