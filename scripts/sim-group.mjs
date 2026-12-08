@@ -333,7 +333,7 @@ function summaryCardOf(sdk) {
   );
 }
 
-/** 文件卡（汇总卡）：带嵌套、且里面能找到文件段或“已传到群文件”的那张。 */
+/** 文件卡：带嵌套、且里面能找到文件段或“已传到群文件”的那张。 */
 function filesCardOf(sdk) {
   return (
     forwardsOf(sdk).find(
@@ -357,7 +357,7 @@ function fileSegmentsOf(call) {
   return out;
 }
 
-/** 顶层节点里的嵌套转发段（汇总卡的变更、文件两条总卡）。 */
+/** 顶层节点里的嵌套转发段（文件卡的变更、文件两条总卡）。 */
 function nestedForwardsOf(call) {
   return nodesOf(call).flatMap((node) =>
     (Array.isArray(node.segments) ? node.segments : []).filter((seg) => seg.type === "forward"),
@@ -410,7 +410,7 @@ async function main() {
     check("卡片标题是版本号", preview.title === "HanaAgent 1.2.3", JSON.stringify(preview));
     check("摘要卡写条数", JSON.stringify(preview.preview) === JSON.stringify(["共 3 项更新"]), JSON.stringify(preview.preview));
     check(
-      "汇总卡正面写条数与文件数",
+      "文件卡正面写条数与文件数",
       JSON.stringify(filesPreview.preview) === JSON.stringify(["共 3 项更新", "已上传 2 个文件"]),
       JSON.stringify(filesPreview.preview),
     );
@@ -475,7 +475,7 @@ async function main() {
 
     // 顶层固定四条：摘要、变更、文件、链接。变更细则全收在第二条里。
     const cardNodes = nodesOf(filesCard);
-    check("汇总卡顶层四条节点", cardNodes.length === 4, JSON.stringify(cardNodes.length));
+    check("文件卡顶层四条节点", cardNodes.length === 4, JSON.stringify(cardNodes.length));
     check(
       "第一条是摘要",
       String(cardNodes[0]?.segments?.[0]?.data?.text ?? "").startsWith("修了三处崩溃，换了新图标。"),
@@ -816,7 +816,7 @@ async function main() {
     );
     const filesPreview = filesCardOf(sdk)?.params?.message?.[0]?.data ?? {};
     check(
-      "汇总卡正面与摘要卡对齐，末尾加一行文件数",
+      "文件卡正面与摘要卡对齐，末尾加一行文件数",
       JSON.stringify(filesPreview.preview) ===
         JSON.stringify(["自 v1.2.2 起 3 项更新", "更新于 2026-11-07 16:44", "发布于 2026-11-07 17:15", "已上传 1 个文件"]),
       JSON.stringify(filesPreview.preview),
@@ -1082,7 +1082,7 @@ async function main() {
     );
   });
 
-  await scenario("17. 汇总卡正面只写数量，不列文件名", async ({ store }) => {
+  await scenario("17. 文件卡正面只写数量，不列文件名", async ({ store }) => {
     const NAME = "HanaAgent-1.6.20-beta-Linux-amd64.deb";
     const sdk = makeSdk();
     await createGroupPusher({
@@ -1108,7 +1108,7 @@ async function main() {
     check("底部不再自己写", preview.summary === undefined, String(preview.summary));
   });
 
-  await scenario("18. 汇总卡三条节点，嵌套发不出去时退成正文", async () => {
+  await scenario("18. 文件卡四条节点，嵌套发不出去时退成正文", async () => {
     const nodes = buildFileNodes({
       publishedAt: "2026-11-07T09:15:00.000Z",
       files: [{ name: "a.exe", size: 1024, file_id: "FILE-a", md5: "d".repeat(32), sha256: "e".repeat(64) }],

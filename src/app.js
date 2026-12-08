@@ -36,6 +36,7 @@ import {
   HANDLER_ENDPOINT,
   HANDLER_POLL,
   readLastCheckAt,
+  resumeExistingSchedule,
   scheduleSnapshot,
   schedulingHealth,
   sweepEndpointSchedules,
@@ -346,6 +347,8 @@ export default defineApp(async (sdk) => {
 
   // 上次进程留下的入口计划（身体被中途杀掉时会剩一条）——开机清掉。
   void sweepEndpointSchedules(sdk);
+  // 卸载重装会给轮询计划挂上 app_uninstalled，宿主自己不清；开机时把已有的那条唤醒。
+  void resumeExistingSchedule(sdk);
 
   // ------------------------------------------------------------ 后端路由
 

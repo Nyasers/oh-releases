@@ -90,6 +90,26 @@ export async function ensureSchedule(sdk, intervalSec) {
   return { ok: true, created: true, scheduleId: created.scheduleId, intervalMs };
 }
 
+/**
+ * 装载时把被宿主挂起的轮询计划唤醒。
+ *
+ * 卸载重装会给计划打上 app_uninstalled，宿主自己不清这一种（它只认 App 主动调
+ * resumeSchedule 时做的那次 owner 校验）。不唤醒的话计划看着在、enabled 也为真，
+ * 但调度器每次都跳过，重启一次就少一条腿。
+ *
+ * 只唤醒已有的计划，不新建：装载时建计划会让每次重载多登记一条。
+ */
+export async function resumeExistingSchedule(sdk) {
+  try {
+    const schedules = await sdk.tasks.listSchedules();
+    const own = (schedules || []).find((item) => item && item.handlerKey === HANDLER_POLL && item.scope === "app");
+    if (!own) return false;
+    return await clearStaleSuspension(sdk, own);
+  } catch {
+    return false;
+  }
+}
+
 /** 当前轮询计划的可读快照，给 /state 与 /settings 用。 */
 export async function scheduleSnapshot(sdk) {
   try {

@@ -121,8 +121,8 @@ function unixSeconds(iso) {
 /**
  * 一张卡的正文：摘要、变更详情、链接。
  *
- * 摘要卡与汇总卡共用这套：第一条把这场更新讲清楚，第二条收着全部变更，
- * 最后一条是 Release 页面。汇总卡在前三条后面再加一条文件列表。
+ * 摘要卡与文件卡共用这套：第一条把这场更新讲清楚，第二条收着全部变更，
+ * 最后一条是 Release 页面。文件卡在前三条后面再加一条文件列表。
  *
  * 作者就是机器人自己：每个节点的 name 都写它的昵称。版本号由卡片标题带着，
  * 发布时间由卡片顶部带着，正文里不重复。
@@ -295,7 +295,7 @@ function changeListText(changes) {
 }
 
 /**
- * 文件卡（汇总卡）：一条卡说清这一版。
+ * 文件卡：一条卡说清这一版。
  *
  * 顶层固定四条，多一版变更也不会让群卡变胖：
  *   1. 摘要：这版干了什么，整段铺开
@@ -1018,7 +1018,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     });
     if (!nodes.length) return null;
 
-    // 汇总卡正面：摘要那三行原样，第四行写这次传上去了几个文件。
+    // 文件卡正面：摘要那三行原样，第四行写这次传上去了几个文件。
     const preview = {
       source: "HanaAgent " + label,
       news: [...info.news, "已上传 " + uploaded.length + " 个文件"].slice(0, 4),
