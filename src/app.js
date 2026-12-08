@@ -30,10 +30,12 @@ import { bodyCall } from "./lib/body-client.js";
 import { refreshActivity } from "./lib/chrome.js";
 import { resolveEndpoint } from "./lib/host-endpoint.js";
 import {
+  alignScheduleClock,
   ensureSchedule,
   HANDLER_BACKFILL,
   HANDLER_ENDPOINT,
   HANDLER_POLL,
+  readLastCheckAt,
   scheduleSnapshot,
   schedulingHealth,
   sweepEndpointSchedules,
@@ -212,6 +214,24 @@ export default defineApp(async (sdk) => {
 
   await sdk.tasks.registerHandler(HANDLER_POLL, {
     async run() {
+      // 手动检查也算一次：距上次成功检查还不到一个间隔，这一轮不必再打上游。
+      const state = await callBody("/state").catch(() => null);
+      const lastCheckAt = Number(state?.payload?.last_check_at) || null;
+      const intervalMs =
+        (Number(state?.payload?.settings?.pollIntervalSec) || 21600) * 1000;
+      // 留一点余量：定时器本身会抖，卡满一个间隔再判会把每一轮都跳掉。
+      const slack = Math.min(60000, intervalMs * 0.05);
+      if (lastCheckAt && Date.now() - lastCheckAt < intervalMs - slack) {
+        return {
+          ok: true,
+          skipped: true,
+          reason: "checked-recently",
+          notModified: true,
+          newVersions: [],
+          error: null,
+          checkedAt: lastCheckAt,
+        };
+      }
       const out = await callBody("/check", { body: { source: "schedule" }, timeoutMs: 30000 });
       const payload = out.payload ?? {};
       if (out.status >= 400 || payload.ok === false) {
@@ -359,7 +379,7 @@ export default defineApp(async (sdk) => {
         return c.json({
           ...result,
           schedule: await scheduleSnapshot(sdk),
-          scheduling: await schedulingHealth(sdk),
+          scheduling: await schedulingHealth(sdk, { lastCheckAt: await readLastCheckAt(sdk, dataDir) }),
         });
       }),
     );
@@ -371,7 +391,9 @@ export default defineApp(async (sdk) => {
         return c.json({
           ...(out.payload ?? {}),
           schedule: await scheduleSnapshot(sdk),
-          scheduling: await schedulingHealth(sdk),
+          scheduling: await schedulingHealth(sdk, {
+            lastCheckAt: Number(out.payload?.last_check_at) || null,
+          }),
         });
       }),
     );
@@ -394,6 +416,7 @@ export default defineApp(async (sdk) => {
           seenTag: out.payload?.seenTag ?? null,
           unread: out.payload?.unread ?? null,
           activity: unread > 0 ? "unread" : null,
+          scheduling: await schedulingHealth(sdk, { lastCheckAt: await readLastCheckAt(sdk, dataDir) }),
         });
       }),
     );
@@ -449,7 +472,7 @@ export default defineApp(async (sdk) => {
             schedule.enabled !== false &&
             !(Array.isArray(schedule.suspension) && schedule.suspension.length > 0),
           // 计划是否存在、是否被暂停、有没有 app/tasks.manage 授权，都在这。
-          scheduling: await schedulingHealth(sdk),
+          scheduling: await schedulingHealth(sdk, { lastCheckAt: await readLastCheckAt(sdk, dataDir) }),
         });
       }),
     );
@@ -486,7 +509,7 @@ export default defineApp(async (sdk) => {
               ok: true,
               settings: saved,
               schedule,
-              scheduling: await schedulingHealth(sdk),
+              scheduling: await schedulingHealth(sdk, { lastCheckAt: await readLastCheckAt(sdk, dataDir) }),
               warning: "设置已保存，但轮询计划未能创建：" + messageOf(error),
             });
           }
@@ -495,7 +518,7 @@ export default defineApp(async (sdk) => {
           ok: true,
           settings: saved,
           schedule,
-          scheduling: await schedulingHealth(sdk),
+          scheduling: await schedulingHealth(sdk, { lastCheckAt: await readLastCheckAt(sdk, dataDir) }),
           // 保存后页面会用这份响应刷新状态，所以它必须带上可选项：
           // 不带的话页面会把列表置空，看起来像「保存把选项弄丢了」。
           assetChoices: out.payload?.assetChoices ?? null,
@@ -603,6 +626,8 @@ export default defineApp(async (sdk) => {
             out.payload?.error?.message ?? "检查失败",
           );
         }
+        // 手动检查成功后把计划节拍推后一个间隔：刚查过的数据不该几分钟后又查一遍。
+        await alignScheduleClock(sdk);
         return c.json(out.payload);
       }),
     );

@@ -13,6 +13,7 @@
  * 都会新登记一条，重启一次多一条。所以只在用户明确授权的入口（保存设置、手动
  * 回填）里先 listSchedules 再决定是新建还是改间隔。
  */
+import { bodyCall } from "./body-client.js";
 export const HANDLER_POLL = "poll";
 export const HANDLER_BACKFILL = "backfill";
 /** 身体问协议端入口用的 handler。一次性计划，用完即删。 */
@@ -112,6 +113,49 @@ export async function scheduleSnapshot(sdk) {
   }
 }
 
+/** 身体的最近一次成功检查是否晚于计划上次运行：晚于就说明那条失败记录已经过期。 */
+function checkedAfter(checkedAt, lastRunAt) {
+  return Number.isFinite(checkedAt) && Number.isFinite(lastRunAt) && checkedAt > lastRunAt;
+}
+
+/**
+ * 身体记的「最近一次成功检查」时刻。
+ *
+ * 手动「检查」与定时触发走同一个 pollOnce，成功都会推进它；宿主只把失败记在
+ * 计划上。拿它跟计划的 lastRunAt 比，才知道那条失败是不是已经被一次成功的检查覆盖。
+ */
+export async function readLastCheckAt(sdk, dataDir) {
+  try {
+    const out = await bodyCall(sdk, dataDir, "/state", { timeoutMs: 8000 });
+    const at = Number(out.payload?.last_check_at);
+    return Number.isFinite(at) && at > 0 ? at : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把计划的下一次运行推到「这次检查 + 一个间隔」。
+ *
+ * 宿主只按自己的节拍跑，不知道手动检查也查了一次；不推的话，刚手动刷新完
+ * 过几分钟到点又查一遍。手动与定时是同一件事，节拍就该从最后一次检查起算。
+ */
+export async function alignScheduleClock(sdk) {
+  try {
+    const schedules = await sdk.tasks.listSchedules();
+    const own = (schedules || []).find(
+      (item) => item && item.handlerKey === HANDLER_POLL && item.scope === "app",
+    );
+    if (!own || own.enabled === false) return null;
+    const intervalMs = Number(own.intervalMs);
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) return null;
+    return await sdk.tasks.updateSchedule(own.scheduleId, { runAt: nowMs() + intervalMs });
+  } catch {
+    // 推不动只是节拍不准，不该让检查本身失败。
+    return null;
+  }
+}
+
 /**
  * 定时轮询到底能不能跑。
  *
@@ -122,7 +166,7 @@ export async function scheduleSnapshot(sdk) {
  * enabled 与 suspension 是两套独立的开关：enabled 是用户意图，suspension 是宿主
  * 按当前状态（卸载、崩溃、权限被收）打上的。两个都是空的时候调度器才跑。
  */
-export async function schedulingHealth(sdk) {
+export async function schedulingHealth(sdk, { lastCheckAt: checkedAt = null } = {}) {
   let schedules;
   try {
     schedules = await sdk.tasks.listSchedules();
@@ -153,7 +197,7 @@ export async function schedulingHealth(sdk) {
       message: suspended.join("、"),
     };
   }
-  if (own.lastError) {
+  if (own.lastError && !checkedAfter(checkedAt, own.lastRunAt)) {
     return { available: false, reason: "last-run-failed", code: null, message: own.lastError };
   }
   // 到点该跑却没跑的第二个证据：nextRunAt 已经过了整整一个周期，而 runCount 还是 0。
