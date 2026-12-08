@@ -195,7 +195,10 @@ server.on("upgrade", (req, socket, head) => {
           error: payload?.error ?? { code: "OP_FAILED", message: "操作失败" },
         };
       } else {
-        reply = { id, ok: true, data: payload };
+        // 身体各路由的回包自带 ok:true，与外层重复；剥掉，只留协议层那一个。
+        const data = payload && typeof payload === "object" ? { ...payload } : payload;
+        if (data && typeof data === "object") delete data.ok;
+        reply = { id, ok: true, data };
       }
     } catch (error) {
       reply = {
