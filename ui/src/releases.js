@@ -663,6 +663,8 @@ function ReleasesCard() {
   const [index, setIndex] = React.useState(0);
   const [details, setDetails] = React.useState({});
   const [appState, setAppState] = React.useState(null);
+  // 快照里带的设置整块（除协议端探测）：设置页直接拿它填表，不再发 settings.get。
+  const [settingsBlock, setSettingsBlock] = React.useState(null);
   /**
    * 未读快照：库里比已读锚点新的版本数。真相在后端，这里只是它的镜像，
    * 用来说「版本」标签要不要带点，以及判断用户此刻是不是已经看到最新一版。
@@ -852,6 +854,7 @@ function ReleasesCard() {
         setList({ items: payload.releases.items, total: payload.releases.total ?? 0, offset: 0 });
         setIndex(0);
       }
+      if (payload.settings) setSettingsBlock(payload.settings);
       setStatus("ready");
       const first = payload.releases?.items?.[0];
       if (first?.tag) loadDetail(first.tag, false).catch((err) => setDetailError(err));
@@ -1353,6 +1356,16 @@ function ReleasesCard() {
         .catch(() => {});
     });
     subscribe("oh-releases:download", () => loadState());
+    // 顶栏读数（版本数、上次检查时间、调度状态）由后端推：检查完毕、回填结束、
+    // 设置变化都会推一份，页面不再靠切页去问。
+    subscribe("state", (payload) => {
+      if (!payload) return;
+      setAppState(payload);
+      if (payload.unread) setUnread(payload.unread);
+      seenCountRef.current = Number.isFinite(Number(payload.counts?.versions))
+        ? Number(payload.counts.versions)
+        : null;
+    });
     // 进度：事件带 done/total/speed，直接改那一行，不重拉整份状态。
     subscribe("oh-releases:download-progress", (payload) => applyDownloadProgress(payload));
     // 未读：定时检查入库新版本时推一次，页面不用自己守哨兵。
@@ -1499,13 +1512,10 @@ function ReleasesCard() {
    * 设置/任务面板本就会在挂载时自拉，但顶栏读数（版本数、上次检查）只在
    * loadState 里更新；切页不重拉就会停在上一次的读数上。
    */
-  const onViewChange = React.useCallback(
-    (next) => {
-      setView(next);
-      loadState().catch(() => {});
-    },
-    [loadState],
-  );
+  const onViewChange = React.useCallback((next) => {
+    // 只切显示层：顶栏读数由 state 事件维护，不需要每次切页都去问一遍。
+    setView(next);
+  }, []);
 
   const head = h(StatusHead, {
     state: appState,
@@ -1555,7 +1565,7 @@ function ReleasesCard() {
         { className: "or-set-view" },
         h(SettingsPanel, {
           key: "settings-" + refreshNonce,
-          initialSettings: appState?.settings ?? null,
+          initialPayload: settingsBlock,
           onSaved: () => loadState().catch(() => {}),
           refreshNonce,
         }),

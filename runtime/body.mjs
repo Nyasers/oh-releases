@@ -404,6 +404,8 @@ export function createBody({ dataDir, downloads, milky }) {
           steps: summary?.steps ?? null,
           stored: summary?.stored ?? null,
         });
+        // 回填结束，库里多了东西：顶栏读数与设置页的附选项都跟着变。
+        publish("state", stateSnapshot());
       } catch (error) {
         jobs.finishBackfill(error, null);
         publish("oh-releases:backfill", {
@@ -1348,7 +1350,7 @@ export function createBody({ dataDir, downloads, milky }) {
   /** 上一次报出去的未读数：页面重载后卡片点靠这一比补回来。 */
   let lastUnreadCount = null;
 
-  async function settingsPayload() {
+  async function settingsPayload({ probeGroup = true } = {}) {
     const settings = currentSettings();
     return {
       ok: true,
@@ -1372,7 +1374,8 @@ export function createBody({ dataDir, downloads, milky }) {
       // 供页面上的「恢复默认」用：默认落点是这里算出来的，界面不再拼一份。
       defaultDownloadDir: defaultDownloadDir(dataDir),
       assetChoices: await assetChoicesForLatest(),
-      groupService: await groupSnapshot(),
+      // 探测协议端要联网：快照里不带，设置页打开时单独请求一次。
+      groupService: probeGroup ? await groupSnapshot() : null,
     };
   }
 
@@ -1398,13 +1401,21 @@ export function createBody({ dataDir, downloads, milky }) {
    * 页面首屏要的就是这些：状态、第一页列表、下载任务、待传的群任务。推一次
    * 比让页面连发四个请求实在；之后的变化由事件补，页面不再主动拉。
    */
-  function snapshotPayload() {
+  async function snapshotPayload() {
     const page = store.listVersions({ limit: 100, offset: 0 });
+    const live = downloads.status();
+    const list = downloadsSnapshot(live);
+    const totalSpeed = list.reduce((sum, row) => sum + (Number(row.speed) || 0), 0);
     return {
       state: stateSnapshot(),
       releases: { items: page.items, total: page.total, limit: 100, offset: 0 },
-      downloads: downloadsSnapshot(downloads.status()),
+      downloads: list,
+      // 连接池与总速度在任务页顶部直接要用：一起给，省一次请求。
+      pool: live?.pool ?? null,
+      totalSpeed,
       uploads: store.listPendingGroupUploads(50),
+      // 设置页要的整块（除协议端探测）：也是本地读，一并放在快照里。
+      settings: await settingsPayload({ probeGroup: false }),
     };
   }
 
@@ -1664,6 +1675,9 @@ export function createBody({ dataDir, downloads, milky }) {
       }
       // 手动检查也要让壳知道：计划节拍要从这次检查起算。
       publish("oh-releases:checked", { checkedAt: result.checkedAt ?? Date.now() });
+      // 检查可能入库了新版本：顶栏读数（版本数、上次检查时间）由事件更新，
+      // 页面就不必每次切页都去问一次 state。
+      publish("state", stateSnapshot());
       return {
         status: 200,
         payload: {

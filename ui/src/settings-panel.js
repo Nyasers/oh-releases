@@ -705,8 +705,8 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMi
 
 // ---------------------------------------------------------------- 面板
 
-export function SettingsPanel({ onSaved, refreshNonce, initialSettings }) {
-  const [loading, setLoading] = React.useState(!initialSettings);
+export function SettingsPanel({ onSaved, refreshNonce, initialPayload }) {
+  const [loading, setLoading] = React.useState(!initialPayload);
   // 快照里的设置只填一次，之后以保存结果与重载为准。
   const seededRef = React.useRef(false);
   const [loadError, setLoadError] = React.useState(null);
@@ -798,17 +798,35 @@ export function SettingsPanel({ onSaved, refreshNonce, initialSettings }) {
   }, [applyServerSettings]);
 
   React.useEffect(() => {
-    // 快照里已经带了设置主体（身体连上就推），先用它把表单填上；
-    // settings.get 只补快照没有的那几样：附选项、镜像上限、协议端探测。
-    if (seededRef.current || !initialSettings) return;
+    // 快照里带了整块设置，直接拿来填表；settings.get 不再发。
+    if (seededRef.current || !initialPayload) return;
     seededRef.current = true;
-    applyServerSettings({ settings: initialSettings });
+    applyServerSettings(initialPayload);
     setLoading(false);
-  }, [initialSettings, applyServerSettings]);
+  }, [initialPayload, applyServerSettings]);
+
+  /** 只探测协议端与群列表：快照里带不了这个（它要联网）。 */
+  const probeGroup = React.useCallback(async () => {
+    try {
+      const payload = await request("group.info", { refresh: 1 });
+      setGroupService(payload);
+    } catch (error) {
+      setGroupService({
+        service: { reachable: false, code: error.code ?? "REQUEST_FAILED", message: error.message },
+        groups: null,
+        groupsError: null,
+      });
+    }
+  }, []);
 
   React.useEffect(() => {
+    // 设置主体已经由快照给了：只需要补一次协议端探测。
+    if (initialPayload) {
+      void probeGroup();
+      return;
+    }
     load();
-  }, [load]);
+  }, [load, initialPayload, probeGroup]);
   // 顶栏「刷新」按当前视图生效：设置页挂在这里时，nonce 一变就软重载一次，
   // 不切回整页的「正在读取设置…」。
   const refreshMark = React.useRef(refreshNonce);

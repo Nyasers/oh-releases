@@ -569,9 +569,36 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     };
   }, [applyProgress, wake]);
 
-  // 挂载与切回任务页时各拉一次；非活动期间不拉（事件也只在活动时叫醒）。
+  /** 快照已经带下载列表、连接池、待传任务：连上就填，不再发 downloads.list。 */
+  const seededRef = React.useRef(false);
   React.useEffect(() => {
-    if (active) void load();
+    const live = onEvent("snapshot", (payload) => {
+      if (!payload) return;
+      seededRef.current = true;
+      if (Array.isArray(payload.downloads)) {
+        setData({
+          available: true,
+          pool: payload.pool ?? null,
+          downloads: payload.downloads,
+          totalSpeed: payload.totalSpeed ?? 0,
+        });
+      }
+      if (Array.isArray(payload.uploads)) setUploads(payload.uploads);
+      setError(null);
+      setLoading(false);
+    });
+    return () => live.off();
+  }, []);
+
+  // 挂载与切回任务页时各拉一次；快照先到了就不拉。
+  React.useEffect(() => {
+    if (!active) return undefined;
+    if (seededRef.current) return undefined;
+    // 给长连一个先给的窗口，避免刚连上就重复请求同一份数据。
+    const timer = setTimeout(() => {
+      if (active && !seededRef.current) void load();
+    }, 1500);
+    return () => clearTimeout(timer);
   }, [active, load]);
 
   // 顶栏「刷新」按当前视图生效：任务页挂在这里时，nonce 一变就重拉一次。

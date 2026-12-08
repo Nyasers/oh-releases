@@ -112,13 +112,13 @@ const io = new SocketServer(server, {
   transports: ["websocket"],
 });
 
-io.on("connection", (socket) => {
+io.on("connection", async (socket) => {
   const off = body.subscribeEvents((type, payload) => {
     socket.emit(type, payload);
   });
 
-  // 连上先给一份快照：页面首屏不必再发一串请求。
-  socket.emit("snapshot", body.snapshot());
+  // 连上先给一份快照：页面首屏、任务页与设置页都拿它填，不再各自请求一遍。
+  socket.emit("snapshot", await body.snapshot());
 
   /**
    * 上行：一条命令，结果按事件推回去。
