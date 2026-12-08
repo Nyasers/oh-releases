@@ -19,7 +19,7 @@ import "./downloads.css";
 import "./releases.css";
 import "./material.css";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
-import { api, bodyApi, onEvent, postJson } from "./bridge.js";
+import { api, bodyApi, bodyPostJson, onEvent, postJson } from "./bridge.js";
 import { SettingsPanel } from "./settings-panel.js";
 import { TasksPanel } from "./downloads-panel.js";
 
@@ -743,7 +743,7 @@ function ReleasesCard() {
   }, []);
 
   const loadPage = React.useCallback(async () => {
-    return api("releases?limit=" + FETCH_LIMIT + "&offset=0");
+    return bodyApi("releases?limit=" + FETCH_LIMIT + "&offset=0");
   }, []);
 
   /**
@@ -770,7 +770,7 @@ function ReleasesCard() {
       const pending = inflightRef.current.get(tag);
       if (pending) return pending;
     }
-    const request = api("releases/" + encodeURIComponent(tag) + (force ? "?refresh=1" : ""))
+    const request = bodyApi("releases/" + encodeURIComponent(tag) + (force ? "?refresh=1" : ""))
       .then((detail) => {
         detailsRef.current = { ...detailsRef.current, [tag]: detail };
         setDetails(detailsRef.current);
@@ -1133,7 +1133,7 @@ function ReleasesCard() {
       setDownloading((prev) => ({ ...prev, [key]: true }));
       setNotice(null);
       try {
-        const result = await postJson("download", { tag, name: asset.name });
+        const result = await bodyPostJson("download", { tag, name: asset.name });
         setNotice(
           result?.started === false
             ? asset.name + " 已经在下载。"
@@ -1217,7 +1217,7 @@ function ReleasesCard() {
     async (tag, asset) => {
       setNotice(null);
       try {
-        await postJson("group/upload", { tag, name: asset.name });
+        await bodyPostJson("group/upload", { tag, name: asset.name });
         setNotice("已重新排上 " + asset.name + "，传完会在群里说一声。");
         // 先本地标一步，那一行的丸子立刻回到“传中”，还顺手启动进度轮询。
         applyUploadEvent({ tag, name: asset.name, state: "preparing" });
@@ -1240,7 +1240,7 @@ function ReleasesCard() {
     setRetryingGroup(true);
     setNotice(null);
     try {
-      await postJson("group/upload", { tag: currentTag });
+      await bodyPostJson("group/upload", { tag: currentTag });
       const rows = await bodyApi("group/uploads?tag=" + encodeURIComponent(currentTag));
       applyUploadRows(currentTag, rows?.items);
       setNotice("已重新把这一版排上传，进度会自己更新。");

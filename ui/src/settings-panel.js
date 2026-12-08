@@ -9,7 +9,7 @@ import {
   SettingsStack,
 } from "@hana/app-sdk/components";
 import { Busy, Button, Select, Switch, Tabs, TextInput } from "./m3.js";
-import { api } from "./bridge.js";
+import { api, bodyApi } from "./bridge.js";
 import { assetGroupOf, stripVersion } from "./asset-display.js";
 
 /**
@@ -518,7 +518,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMi
     setPushing(true);
     setPushNote(null);
     try {
-      const page = await api("releases?limit=1&offset=0");
+      const page = await bodyApi("releases?limit=1&offset=0");
       const latest = Array.isArray(page?.items) ? page.items[0] : null;
       if (!latest) {
         setPushNote("库里还没有任何版本，先跑一次检查。");

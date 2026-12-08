@@ -1,5 +1,5 @@
 import { hana } from "@hana/app-sdk/ui";
-import { api, bodyApi, onEvent } from "./bridge.js";
+import { api, bodyApi, bodyPostJson, onEvent } from "./bridge.js";
 import React from "react";
 import { EmptyState, ErrorState, Tooltip } from "@hana/app-sdk/components";
 import { Busy, Button, Tabs } from "./m3.js";
@@ -599,11 +599,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
       setPendingLimit(limit);
       setLimitBusy(true);
       try {
-        await api("downloads/pool", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ limit }),
-        });
+        await bodyPostJson("downloads/pool", { limit });
         await load();
       } catch (limitError) {
         setPendingLimit(null);
@@ -641,11 +637,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     async (item, action) => {
       setBusyKey(item.key);
       try {
-        await api("downloads/action", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ key: item.key, action }),
-        });
+        await bodyPostJson("downloads/action", { key: item.key, action });
         await load();
       } catch (actionError) {
         onToast?.(actionError.message, "error");

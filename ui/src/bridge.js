@@ -127,6 +127,15 @@ export function postJson(path, payload) {
   });
 }
 
+/** 直连身体的写操作（起下载、改连接池、发群）：不需要宿主资源，走同一条长连。 */
+export function bodyPostJson(path, payload) {
+  return bodyApi(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
 /** 长连地址（SSE），直连身体。拿不到 runtimeId 时返回 null，调用方回落到轮询。 */
 export async function bodyStreamUrl(path) {
   const base = await resolvePrefix();
