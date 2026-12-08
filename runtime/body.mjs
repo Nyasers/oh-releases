@@ -1800,9 +1800,18 @@ export function createBody({ dataDir, downloads, milky }) {
     async "GET /group"({ query }) {
       const force = query.get("refresh") === "1";
       const asked = query.get("group");
+      const askedId = typeof asked === "string" && asked ? asked : null;
+      // 只要某一个群的文件夹：回包里不该再带一遍服务状态与群列表。
+      if (askedId && !force) {
+        const listed = await foldersOf(askedId, { force });
+        return {
+          status: 200,
+          payload: { ok: true, groupId: askedId, folders: listed.folders, foldersError: listed.foldersError },
+        };
+      }
       const snapshot = await groupSnapshot({
         force,
-        groupId: typeof asked === "string" && asked ? asked : null,
+        groupId: askedId,
       });
       sweepStaleUploads(store);
       return {

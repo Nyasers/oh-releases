@@ -484,7 +484,7 @@ function GroupSection({ group, service, onPatch, onRefresh, refreshing, onOpenMi
 
   React.useEffect(() => {
     if (!currentId || !service?.service?.online) return;
-    if (folders.groupId === currentId && folders.items.length) return;
+    if (folders.groupId === currentId && (folders.items.length || Array.isArray(service?.folders))) return;
     let alive = true;
     setFolders((prev) => ({ ...prev, groupId: currentId, loading: true, error: null }));
     request("group.info", { group: currentId })
