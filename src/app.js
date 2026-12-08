@@ -348,7 +348,10 @@ export default defineApp(async (sdk) => {
   // 上次进程留下的入口计划（身体被中途杀掉时会剩一条）——开机清掉。
   void sweepEndpointSchedules(sdk);
   // 卸载重装会给轮询计划挂上 app_uninstalled，宿主自己不清；开机时把已有的那条唤醒。
-  void resumeExistingSchedule(sdk);
+  void resumeExistingSchedule(sdk).then((out) => {
+    if (out?.resumed) logInfo("oh-releases 轮询计划已从卸载挂起中恢复：" + out.scheduleId);
+    else if (out?.error) logWarn("oh-releases 轮询计划没能唤醒：" + out.error);
+  });
 
   // ------------------------------------------------------------ 后端路由
 

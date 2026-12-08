@@ -99,14 +99,31 @@ export async function ensureSchedule(sdk, intervalSec) {
  *
  * 只唤醒已有的计划，不新建：装载时建计划会让每次重载多登记一条。
  */
-export async function resumeExistingSchedule(sdk) {
+export async function resumeExistingSchedule(sdk, { attempts = 4, delayMs = 2000 } = {}) {
+  let last = { resumed: false, reason: "unknown" };
+  for (let i = 0; i < attempts; i += 1) {
+    last = await resumeOnce(sdk);
+    // 成功了，或者本来就没东西可恢复，就不再试。
+    if (last.resumed || last.reason === "no-schedule" || last.reason === "not-suspended") return last;
+    if (i < attempts - 1) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  return last;
+}
+
+/**
+ * 试一次。装载早期宿主还没把本 App 登记成 task owner，那会儿 resume 会回
+ * “owner is unavailable”，所以外面要重试。
+ */
+async function resumeOnce(sdk) {
   try {
     const schedules = await sdk.tasks.listSchedules();
     const own = (schedules || []).find((item) => item && item.handlerKey === HANDLER_POLL && item.scope === "app");
-    if (!own) return false;
-    return await clearStaleSuspension(sdk, own);
-  } catch {
-    return false;
+    if (!own) return { resumed: false, reason: "no-schedule" };
+    if (!suspensionReasons(own).includes("app_uninstalled")) return { resumed: false, reason: "not-suspended" };
+    await sdk.tasks.resumeSchedule(own.scheduleId);
+    return { resumed: true, scheduleId: own.scheduleId };
+  } catch (error) {
+    return { resumed: false, error: String((error && error.message) || error) };
   }
 }
 
