@@ -539,6 +539,26 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     void load();
   }, [active, load]);
 
+  /** 上传进度：直接改那一行的 sent/total/state；只有终态才回头对一次账。 */
+  const applyUpload = React.useCallback(
+    (payload) => {
+      const tag = String(payload?.tag ?? "");
+      const name = String(payload?.name ?? "");
+      if (!tag || !name) return;
+      const state = typeof payload?.state === "string" ? payload.state : null;
+      const sent = Number(payload?.sent) || 0;
+      const total = Number(payload?.total) || 0;
+      setUploads((prev) =>
+        prev.map((row) =>
+          row.tag === tag && row.name === name ? { ...row, state: state ?? row.state, sent, total } : row,
+        ),
+      );
+      // 终态要拿最终的 path 与 verified，回过头对一次账。
+      if (state === "done" || state === "failed") void load();
+    },
+    [load],
+  );
+
   /** 下载/发群的终态事件与上传状态变化要重拉；进度由 applyProgress 直接吃。 */
   React.useEffect(() => {
     const offs = [];
@@ -556,7 +576,8 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
     };
     bind("oh-releases:download-progress", applyProgress);
     bind("oh-releases:download", wake);
-    bind("oh-releases:group-upload", wake);
+    // 上传进度每秒都在推，不能每次都回头拉一遍快照：直接改那一行。
+    bind("oh-releases:group-upload", applyUpload);
     return () => {
       cancelled = true;
       for (const off of offs) {
@@ -567,7 +588,7 @@ export function TasksPanel({ onToast, refreshNonce, active = true }) {
         }
       }
     };
-  }, [applyProgress, wake]);
+  }, [applyProgress, applyUpload, wake]);
 
   /** 快照已经带下载列表、连接池、待传任务：连上就填，不再发 downloads.list。 */
   const seededRef = React.useRef(false);
