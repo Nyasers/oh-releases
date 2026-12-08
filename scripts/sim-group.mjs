@@ -526,8 +526,10 @@ async function main() {
     check("文件整组收起，每份一张小卡", fileCards.length === 2, JSON.stringify(fileCards.length));
     const firstFileCard = fileCards[0]?.segments?.[0]?.data ?? {};
     check(
-      "文件小卡卡面是文件名与大小",
-      firstFileCard.title === "HanaAgent-Setup-1.2.3.exe" && JSON.stringify(firstFileCard.preview) === JSON.stringify(["598.0 MB"]),
+      "文件小卡标题用短名、预览三行",
+      firstFileCard.title === "HanaAgent-Setup-1.2.3.exe" &&
+        JSON.stringify(firstFileCard.preview) ===
+          JSON.stringify(["HanaAgent-Setup-1.2.3.exe", "sha256 " + "a".repeat(64), "598.0 MB"]),
       JSON.stringify([firstFileCard.title, firstFileCard.preview]),
     );
     check(
@@ -536,6 +538,11 @@ async function main() {
         firstFileCard.messages[0]?.segments?.[0]?.type === "file" &&
         String(firstFileCard.messages[1]?.segments?.[0]?.data?.text ?? "").startsWith("sha256 "),
       JSON.stringify((firstFileCard.messages ?? []).map((msg) => msg.segments?.[0]?.type)),
+    );
+    check(
+      "版本号后面的那段切出来当标题",
+      fileCards[1]?.segments?.[0]?.data?.title === "macOS-arm64.zip",
+      String(fileCards[1]?.segments?.[0]?.data?.title),
     );
     check(
       "层三不再嵌套",

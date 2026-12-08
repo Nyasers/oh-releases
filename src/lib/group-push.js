@@ -228,8 +228,24 @@ function linkNode(tag, { name, uin, at }) {
   return { name, uin, ...at, text: clampText(releaseUrl(tagText), NODE_TEXT_MAX) };
 }
 
-/** 一份文件 → 一张小卡：卡面是文件名与大小，展开是文件段与 sha256。 */
-function fileCardNode(file, { name, uin, at }) {
+/**
+ * 文件名的短名：切掉产品名与版本号，只留平台、架构与扩展名。
+ *
+ * HanaAgent-1.6.40-beta-Windows-x64.exe → Windows-x64.exe
+ * 按版本号切，单个文件也能用，不靠同类文件的公共前缀。切不出来就用完整名。
+ */
+function shortNameOf(name, version) {
+  const full = String(name ?? "");
+  const v = String(version ?? "").trim().replace(/^v/i, "");
+  if (!v) return full;
+  const idx = full.toLowerCase().indexOf(v.toLowerCase());
+  if (idx < 0) return full;
+  const rest = full.slice(idx + v.length).replace(/^[-_.]+/, "");
+  return rest.length >= 4 && !rest.startsWith(".") ? rest : full;
+}
+
+/** 一份文件 → 一张小卡：卡面标题是短名，预览三行是完整名、hash 与大小。 */
+function fileCardNode(file, { name, uin, at, version }) {
   const size = formatBytes(file.size);
   const messages = [];
   if (file.file_id && file.md5) {
@@ -247,7 +263,14 @@ function fileCardNode(file, { name, uin, at }) {
   if (typeof file.sha256 === "string" && file.sha256) {
     messages.push(cardMessage([{ type: "text", data: { text: "sha256 " + file.sha256 } }], { name, uin, at }));
   }
-  return cardNode({ messages, title: file.name, preview: size ? [size] : [], name, uin, at });
+  return cardNode({
+    messages,
+    title: shortNameOf(file.name, version),
+    preview: [file.name, ...(file.sha256 ? ["sha256 " + file.sha256] : []), ...(size ? [size] : [])],
+    name,
+    uin,
+    at,
+  });
 }
 
 /** 变更整组退成普通消息时的文字：一条一段，类型与标题在前，描述在后。 */
@@ -269,7 +292,7 @@ function changeListText(changes) {
  *
  * 每条节点同时带 text：嵌套发不出去时退成普通消息，这一条仍有东西可发。
  */
-export function buildFileNodes({ publishedAt, files, senderName, senderUin, summary, items, tag, news }) {
+export function buildFileNodes({ publishedAt, files, senderName, senderUin, summary, items, tag, news, version }) {
   const uin = Number(senderUin) || 0;
   const name = String(senderName ?? "HanaAgent").slice(0, 40);
   const nodes = [];
@@ -288,7 +311,7 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin, summ
   // ---- 第三条：文件整组一层，每份一对 file 与 sha256
   const uploaded = Array.isArray(files) ? files.filter((file) => file && file.name) : [];
   if (uploaded.length) {
-    const cards = uploaded.map((file) => fileCardNode(file, { name, uin, at }));
+    const cards = uploaded.map((file) => fileCardNode(file, { name, uin, at, version }));
     const sums = uploaded
       .filter((file) => typeof file.sha256 === "string" && file.sha256)
       .map((file) => String(file.sha256) + "  " + file.name);
@@ -967,6 +990,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     }
 
     const self = await resolveSelf();
+    const label = typeof version.version === "string" ? version.version : version.tag;
     const nodes = buildFileNodes({
       publishedAt: info.releaseAt ?? info.digest.generatedAt ?? null,
       files: uploaded,
@@ -976,10 +1000,10 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       items: info.items,
       tag: version.tag,
       news: info.news,
+      version: label,
     });
     if (!nodes.length) return null;
 
-    const label = typeof version.version === "string" ? version.version : version.tag;
     // 汇总卡正面：摘要那三行原样，第四行写这次传上去了几个文件。
     const preview = {
       source: "HanaAgent " + label,
