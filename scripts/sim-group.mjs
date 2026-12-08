@@ -416,8 +416,6 @@ async function main() {
       JSON.stringify(filesPreview.preview) === JSON.stringify(["共 3 项更新", "上传了 2 个文件"]),
       JSON.stringify(filesPreview.preview),
     );
-    check("汇总卡底部写两样都有", filesPreview.summary === "查看变更与文件", String(filesPreview.summary));
-    check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
     const nodes = forward?.params?.message?.[0]?.data?.messages ?? [];
     const texts = nodes.map((node) => node.segments[0].data.text);
     check("节点作者是机器人自己", nodes.every((node) => node.user_id === 1161722058), JSON.stringify(nodes.map((n) => n.user_id)));
@@ -475,13 +473,24 @@ async function main() {
     );
     check(
       "第四条是链接",
-      String(cardNodes[3]?.segments?.[0]?.data?.text ?? "").startsWith("完整更新日志："),
+      String(cardNodes[3]?.segments?.[0]?.data?.text ?? "").startsWith("https://github.com/"),
       String(cardNodes[3]?.segments?.[0]?.data?.text ?? "").slice(0, 40),
     );
     const nested = nestedForwardsOf(filesCard);
     check("第二条收变更、第三条收文件", nested.length === 2, JSON.stringify(nested.length));
     check("第二条是变更详情卡", nested[0]?.data?.title === "变更详情", String(nested[0]?.data?.title));
     check("第三条是文件列表卡", nested[1]?.data?.title === "文件列表", String(nested[1]?.data?.title));
+    check(
+      "变更详情预览与摘要卡一致",
+      JSON.stringify(nested[0]?.data?.preview ?? null) === JSON.stringify(["共 3 项更新"]),
+      JSON.stringify(nested[0]?.data?.preview),
+    );
+    check(
+      "文件列表预览是文件名与大小",
+      JSON.stringify(nested[1]?.data?.preview ?? null) ===
+        JSON.stringify(["HanaAgent-Setup-1.2.3.exe (598.0 MB)", "HanaAgent-1.2.3-macOS-arm64.zip (537.0 MB)"]),
+      JSON.stringify(nested[1]?.data?.preview),
+    );
 
     const changeCards = nested[0]?.data?.messages ?? [];
     check("变更整组收起，每条一张小卡", changeCards.length === 3, JSON.stringify(changeCards.length));
@@ -788,7 +797,7 @@ async function main() {
         JSON.stringify(["自 v1.2.2 起 3 项更新", "更新于 2026-11-07 16:44", "发布于 2026-11-07 17:15", "上传了 1 个文件"]),
       JSON.stringify(filesPreview.preview),
     );
-    check("底部是入口文案", preview.summary === "查看更新详情", String(preview.summary));
+    check("底部不再自己写", preview.summary === undefined, String(preview.summary));
     check(
       "正文第一条不再重复日期",
       !/发布$/.test(nodes[0].segments[0].data.text),
@@ -1072,7 +1081,7 @@ async function main() {
       JSON.stringify(preview.preview) === JSON.stringify(["上传了 1 个文件"]),
       JSON.stringify(preview.preview),
     );
-    check("底部写两样都有", preview.summary === "查看变更与文件", String(preview.summary));
+    check("底部不再自己写", preview.summary === undefined, String(preview.summary));
   });
 
   await scenario("18. 汇总卡三条节点，嵌套发不出去时退成正文", async () => {
@@ -1103,7 +1112,7 @@ async function main() {
     );
     check(
       "第四条是链接",
-      String(nodes[3]?.text ?? "").startsWith("完整更新日志：") && String(nodes[3]?.text ?? "").includes("/releases/tag/v1.2.3"),
+      String(nodes[3]?.text ?? "").startsWith("https://github.com/") && String(nodes[3]?.text ?? "").includes("/releases/tag/v1.2.3"),
       String(nodes[3]?.text ?? "").slice(0, 60),
     );
     const changeCard = nodes[1]?.segments?.[0]?.data?.messages?.[0] ?? {};

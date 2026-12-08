@@ -259,7 +259,7 @@ function changeListText(changes) {
  *
  * 每条节点同时带 text：嵌套发不出去时退成普通消息，这一条仍有东西可发。
  */
-export function buildFileNodes({ publishedAt, files, senderName, senderUin, summary, items, tag }) {
+export function buildFileNodes({ publishedAt, files, senderName, senderUin, summary, items, tag, news }) {
   const uin = Number(senderUin) || 0;
   const name = String(senderName ?? "HanaAgent").slice(0, 40);
   const nodes = [];
@@ -291,10 +291,9 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin, summ
           type: "forward",
           data: {
             messages: toMilkyMessages(cards),
-            // 总卡标题固定，具体的东西放预览行；提示只当卡片属性，不进内层消息。
+            // 总卡标题固定；预览与摘要卡写同一组，因为外壳被转发时会重置，得靠内层自己讲清楚。
             title: "变更详情",
-            preview: items2.slice(0, 4).map((item) => pickZh(item.title) || KIND_LABEL[item.kind] || "变更"),
-            prompt: "点开逐条看",
+            preview: (Array.isArray(news) ? news : []).slice(0, 4),
           },
         },
       ],
@@ -321,12 +320,12 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin, summ
           type: "forward",
           data: {
             messages: toMilkyMessages(cards),
+            // 与之前那张文件卡正面一致：一行一个文件名，后面跟大小。
             title: "文件列表",
             preview: uploaded.slice(0, 4).map((file) => {
               const size = formatBytes(file.size);
-              return size ? file.name + " · " + size : file.name;
+              return size ? file.name + " (" + size + ")" : file.name;
             }),
-            prompt: "点开选平台",
           },
         },
       ],
@@ -336,7 +335,7 @@ export function buildFileNodes({ publishedAt, files, senderName, senderUin, summ
   // ---- 第四条：这一版在 GitHub 上的页面。裸链接在 QQ 里会自动变成可点的蓝色链接，
   // 放在最后，读完条表就知道点哪儿看全部细节。
   const tagText = typeof tag === "string" ? tag.trim() : "";
-  if (tagText) nodes.push({ name, uin, ...at, text: clampText("完整更新日志：\n" + releaseUrl(tagText), NODE_TEXT_MAX) });
+  if (tagText) nodes.push({ name, uin, ...at, text: clampText(releaseUrl(tagText), NODE_TEXT_MAX) });
 
   return nodes;
 }
@@ -916,7 +915,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     if (!nodes.length) return null;
 
     const label = typeof version.version === "string" ? version.version : version.tag;
-    const preview = { source: "HanaAgent " + label, news: info.news.slice(0, 3), summary: "查看更新详情" };
+    const preview = { source: "HanaAgent " + label, news: info.news.slice(0, 3) };
 
     if (self.uin > 0) {
       const sent = await sendGroupForward(sdk, target.id, nodes, preview);
@@ -991,6 +990,7 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
       summary: version.summary?.zh ?? info.digest.summary?.zh ?? "",
       items: info.items,
       tag: version.tag,
+      news: info.news,
     });
     if (!nodes.length) return null;
 
@@ -999,7 +999,6 @@ export function createGroupPusher({ sdk, store, getSettings, ensureLocalFile, on
     const preview = {
       source: "HanaAgent " + label,
       news: [...info.news, "上传了 " + uploaded.length + " 个文件"].slice(0, 4),
-      summary: "查看变更与文件",
     };
 
     if (self.uin > 0) {
